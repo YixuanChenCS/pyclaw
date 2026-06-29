@@ -555,6 +555,55 @@ a:hover {
   line-height: 1.45;
 }
 
+.observability-content {
+  gap: 14px;
+}
+
+.observability-block h3 {
+  margin: 0 0 8px;
+  color: #425161;
+  font-size: 12px;
+  letter-spacing: 0;
+}
+
+.alert-list,
+.audit-list,
+.usage-grid {
+  display: grid;
+  gap: 8px;
+}
+
+.usage-row,
+.audit-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(72px, 0.7fr) minmax(90px, 0.8fr) minmax(90px, 0.8fr);
+  gap: 8px;
+  align-items: center;
+  padding: 8px;
+  border: 1px solid #e2e7ed;
+  border-radius: 6px;
+  background: #fbfcfd;
+  color: #364555;
+  font-size: 12px;
+}
+
+.audit-row {
+  grid-template-columns: minmax(0, 1.2fr) minmax(120px, 0.8fr) minmax(90px, 0.8fr);
+}
+
+.audit-row div {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+
+.audit-row strong,
+.usage-row span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .danger-button {
   border-color: #d88989;
   color: #9b1c1c;

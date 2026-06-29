@@ -53,9 +53,30 @@ Architecture details and current limitations are documented in [docs/execution_r
 
 ## Development
 
+Run Python tests from the repository root:
+
 ```bash
 pytest tests/unit -q
 pytest tests/integration -q
 pytest tests/optional -q
 pytest tests/online -q
 ```
+
+Start the API from the repository root:
+
+```bash
+export PYCLAW_API_WORKSPACE_ROOTS="$PWD"
+export PYCLAW_API_DB_PATH="$PWD/.execution_runtime/runtime.sqlite3"
+export PYCLAW_API_BEARER_TOKEN="local-dev-token"
+uv run --with uvicorn uvicorn apps.api.main:app --reload
+```
+
+Start the dashboard from its package directory:
+
+```bash
+cd apps/dashboard_web
+npm install
+npm run dev
+```
+
+The repository root does not have a `package.json`; npm commands for the dashboard must run in `apps/dashboard_web`.

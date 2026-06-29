@@ -4,6 +4,7 @@ import json
 import logging
 from collections import Counter
 from dataclasses import dataclass
+from inspect import isawaitable
 from time import perf_counter
 from uuid import uuid4
 
@@ -75,6 +76,7 @@ class APIMetrics:
 def install_operability(app: FastAPI, *, config: APIConfig) -> None:
     metrics = APIMetrics()
     access_logger = logging.getLogger("pyclaw.api.access")
+    audit_logger = logging.getLogger("pyclaw.api.audit")
     app.state.api_metrics = metrics
 
     @app.middleware("http")
@@ -123,6 +125,13 @@ def install_operability(app: FastAPI, *, config: APIConfig) -> None:
                 separators=(",", ":"),
             )
         )
+        await _record_audit_log_if_needed(
+            request,
+            route=route,
+            request_id=request_id,
+            status_code=response.status_code,
+            logger=audit_logger,
+        )
         return response
 
 
@@ -164,6 +173,85 @@ def _resolve_route_template(request: Request) -> str:
     route = request.scope.get("route")
     path = getattr(route, "path", None)
     return str(path or request.url.path)
+
+
+async def _record_audit_log_if_needed(
+    request: Request,
+    *,
+    route: str,
+    request_id: str,
+    status_code: int,
+    logger: logging.Logger,
+) -> None:
+    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return
+    if is_public_request(request):
+        return
+
+    platform_api = getattr(request.app.state, "platform_api", None)
+    record_audit_log = getattr(platform_api, "record_audit_log", None)
+    if not callable(record_audit_log):
+        return
+
+    action = _audit_action(request.method, route)
+    resource_type, resource_id = _audit_resource(request)
+    result = "accepted" if status_code < 400 else "rejected"
+    auth_context = getattr(request.state, "auth_context", None)
+    try:
+        maybe_awaitable = record_audit_log(
+            action=action,
+            result=result,
+            request_id=request_id,
+            actor=getattr(auth_context, "subject", None),
+            resource_type=resource_type,
+            resource_id=resource_id,
+            run_id=request.path_params.get("run_id"),
+            workspace_id=request.query_params.get("workspace_id"),
+            ip=request.client.host if request.client is not None else None,
+            user_agent=request.headers.get("user-agent"),
+            payload={
+                "method": request.method,
+                "route": route,
+                "path": request.url.path,
+                "status_code": status_code,
+            },
+        )
+        if isawaitable(maybe_awaitable):
+            await maybe_awaitable
+    except Exception:
+        logger.warning(
+            "failed to record audit log",
+            extra={"request_id": request_id, "route": route, "action": action},
+            exc_info=True,
+        )
+
+
+def _audit_action(method: str, route: str) -> str:
+    if method == "POST" and route == "/runs":
+        return "runs.create"
+    if method == "POST" and route == "/runs/{run_id}/cancel":
+        return "runs.cancel"
+    if method == "POST" and route == "/runs/{run_id}/recovery/rollback":
+        return "runs.recovery.rollback"
+    if method == "POST" and route in {"/approvals/{approval_id}", "/approvals/{approval_id}/decision"}:
+        return "approvals.decide"
+    if method == "POST" and route == "/deployments":
+        return "deployments.create"
+    return f"{method.lower()} {route}"
+
+
+def _audit_resource(request: Request) -> tuple[str | None, str | None]:
+    for resource_type, param in (
+        ("run", "run_id"),
+        ("approval", "approval_id"),
+        ("artifact", "artifact_id"),
+        ("deployment", "deployment_id"),
+    ):
+        value = request.path_params.get(param)
+        if value is not None:
+            return resource_type, str(value)
+    first_segment = request.url.path.strip("/").split("/", 1)[0]
+    return (first_segment[:-1] if first_segment.endswith("s") else first_segment) or None, None
 
 
 def _escape_label_value(value: str) -> str:

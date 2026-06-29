@@ -39,11 +39,10 @@ from services.agent_core import (
 )
 from services.agent_core.validation import AgentStateValidationError
 from services.execution_runtime import ExecutionRuntimeService, SQLiteExecutionRuntimeRepository
-from services.ops_observability import OpsObservabilityService
+from services.ops_observability import OpsObservabilityService, SQLiteOpsObservabilityService
 from services.repo_intelligence import LocalRepoIntelligenceService, RepoIntelligenceService
 
 from apps._local_support import (
-    NoopObservabilityService,
     WorkspaceRegistryRepoStore,
     synthesize_run_result,
 )
@@ -246,6 +245,55 @@ class LocalPlatformAPIAdapter(PlatformAPI):
             "status": health.status,
             "runtime": runtime_details,
         }
+
+    async def record_audit_log(self, **kwargs) -> dict[str, object] | None:
+        record_audit_log = getattr(self._observability, "record_audit_log", None)
+        if not callable(record_audit_log):
+            return None
+        record = await record_audit_log(**kwargs)
+        to_dict = getattr(record, "to_dict", None)
+        if callable(to_dict):
+            return to_dict()
+        return None
+
+    async def list_audit_logs(
+        self,
+        *,
+        run_id: str | None = None,
+        limit: int = 100,
+    ) -> Sequence[dict[str, object]]:
+        list_audit_logs = getattr(self._observability, "list_audit_logs", None)
+        if not callable(list_audit_logs):
+            return ()
+        records = await list_audit_logs(run_id=run_id, limit=limit)
+        return tuple(
+            record.to_dict() if callable(getattr(record, "to_dict", None)) else dict(record)
+            for record in records
+        )
+
+    async def get_trace(self, trace_id: str) -> dict[str, object] | None:
+        get_trace = getattr(self._observability, "get_trace", None)
+        if not callable(get_trace):
+            return None
+        trace = await get_trace(trace_id)
+        return None if trace is None else dict(trace)
+
+    async def get_usage_report(
+        self,
+        *,
+        group_by: str = "workspace_id",
+        limit: int = 100,
+    ) -> dict[str, object]:
+        get_usage_report = getattr(self._observability, "get_usage_report", None)
+        if not callable(get_usage_report):
+            return {"group_by": group_by, "items": []}
+        return dict(await get_usage_report(group_by=group_by, limit=limit))
+
+    async def list_alerts(self) -> Sequence[dict[str, object]]:
+        list_alerts = getattr(self._observability, "list_alerts", None)
+        if not callable(list_alerts):
+            return ()
+        return tuple(dict(alert) for alert in await list_alerts())
 
     async def list_approvals(
         self,
@@ -647,13 +695,16 @@ def create_local_platform_api_from_config(
 ) -> PlatformAPI:
     workspace_store = WorkspaceRegistryRepoStore()
     repo_intelligence = LocalRepoIntelligenceService()
-    observability = NoopObservabilityService()
+    observability = SQLiteOpsObservabilityService(_observability_db_path(config.runtime_db_path))
     stack = build_local_agent_runner_stack(
         config=config,
         repo_store=workspace_store,
         repo_intelligence=repo_intelligence,
         deployment_adapter=deployment_adapter,
     )
+    set_observability = getattr(stack.execution_runtime, "set_observability", None)
+    if callable(set_observability):
+        set_observability(observability)
     return LocalPlatformAPIAdapter(
         agent_core=stack.agent_core,
         execution_runtime=stack.execution_runtime,
@@ -661,6 +712,10 @@ def create_local_platform_api_from_config(
         observability=observability,
         coordinator=stack.coordinator,
     )
+
+
+def _observability_db_path(runtime_db_path: str) -> Path:
+    return Path(runtime_db_path).parent / "observability.sqlite3"
 
 
 __all__ = [

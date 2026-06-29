@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from packages.provider_adapters import DeploymentAdapter
 from services.agent_core import LocalAgentRunnerConfig, build_local_agent_runner_stack, resolve_local_agent_runner_config
+from services.ops_observability import SQLiteOpsObservabilityService
 from services.repo_intelligence import LocalRepoIntelligenceService
 
-from apps._local_support import NoopObservabilityService, WorkspaceRegistryRepoStore
+from apps._local_support import WorkspaceRegistryRepoStore
 from apps.api.errors import register_error_handlers
 from apps.api.operability import install_operability
 from apps.api.platform_api import (
@@ -41,6 +44,7 @@ _OPENAPI_TAGS = [
     {"name": "approvals", "description": "Human approval inspection and approval decisions."},
     {"name": "artifacts", "description": "Run artifact listing and artifact retrieval."},
     {"name": "deployments", "description": "Deployment trigger requests for completed runs."},
+    {"name": "observability", "description": "Audit logs, traces, alerts, and usage reports."},
 ]
 
 _API_DESCRIPTION = (
@@ -99,13 +103,16 @@ def create_local_platform_api_from_config(
 ) -> PlatformAPI:
     workspace_store = WorkspaceRegistryRepoStore()
     repo_intelligence = LocalRepoIntelligenceService()
-    observability = NoopObservabilityService()
+    observability = SQLiteOpsObservabilityService(_observability_db_path(config.runtime_db_path))
     stack = build_local_agent_runner_stack(
         config=config,
         repo_store=workspace_store,
         repo_intelligence=repo_intelligence,
         deployment_adapter=deployment_adapter,
     )
+    set_observability = getattr(stack.execution_runtime, "set_observability", None)
+    if callable(set_observability):
+        set_observability(observability)
     return LocalPlatformAPIAdapter(
         agent_core=stack.agent_core,
         execution_runtime=stack.execution_runtime,
@@ -113,6 +120,10 @@ def create_local_platform_api_from_config(
         observability=observability,
         coordinator=stack.coordinator,
     )
+
+
+def _observability_db_path(runtime_db_path: str) -> Path:
+    return Path(runtime_db_path).parent / "observability.sqlite3"
 
 
 __all__ = [

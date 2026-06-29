@@ -25,6 +25,7 @@ _READ_PERMISSIONS = frozenset(
         "events:read",
         "approvals:read",
         "artifacts:read",
+        "observability:read",
     }
 )
 

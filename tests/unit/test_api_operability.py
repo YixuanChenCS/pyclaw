@@ -10,6 +10,9 @@ from packages.shared_types import HealthCheckResult
 
 
 class _OperabilityPlatformAPI:
+    def __init__(self) -> None:
+        self.audit_logs = []
+
     async def get_health(self) -> HealthCheckResult:
         return HealthCheckResult(
             service="platform-api",
@@ -31,6 +34,13 @@ class _OperabilityPlatformAPI:
 
     async def get_run(self, run_id: str):
         return None
+
+    async def create_run(self, request):
+        return "run_audit"
+
+    async def record_audit_log(self, **kwargs):
+        self.audit_logs.append(kwargs)
+        return kwargs
 
     async def get_operability_snapshot(self) -> dict[str, object]:
         return {
@@ -166,3 +176,41 @@ def test_runtime_metrics_endpoint_is_public_when_api_token_is_enabled():
 
     assert response.status_code == 200
     assert "pyclaw_runtime_active_lease_count 3" in response.text
+
+
+def test_mutating_request_records_audit_log():
+    platform_api = _OperabilityPlatformAPI()
+    app = create_app(platform_api=platform_api)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/runs",
+            headers={"X-Request-ID": "req-audit"},
+            json={
+                "workspace_id": "ws_alpha",
+                "session_id": "session_alpha",
+                "prompt": "do work",
+            },
+        )
+
+    assert response.status_code == 202
+    assert platform_api.audit_logs == [
+        {
+            "action": "runs.create",
+            "result": "accepted",
+            "request_id": "req-audit",
+            "actor": None,
+            "resource_type": "run",
+            "resource_id": None,
+            "run_id": None,
+            "workspace_id": None,
+            "ip": "testclient",
+            "user_agent": "testclient",
+            "payload": {
+                "method": "POST",
+                "route": "/runs",
+                "path": "/runs",
+                "status_code": 202,
+            },
+        }
+    ]

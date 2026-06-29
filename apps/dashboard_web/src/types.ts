@@ -140,3 +140,58 @@ export interface HealthResult {
   checked_at: string;
   details: Record<string, unknown>;
 }
+
+export interface AuditLogRecord {
+  audit_id: string;
+  created_at?: string | null;
+  request_id?: string | null;
+  actor?: string | null;
+  action: string;
+  resource_type?: string | null;
+  resource_id?: string | null;
+  run_id?: string | null;
+  workspace_id?: string | null;
+  result: string;
+  ip?: string | null;
+  user_agent?: string | null;
+  payload?: Record<string, unknown>;
+}
+
+export interface UsageReportItem {
+  key: string;
+  runs_total: number;
+  runs_failed: number;
+  input_tokens: number;
+  output_tokens: number;
+  command_count: number;
+  approval_count: number;
+}
+
+export interface UsageReport {
+  group_by: string;
+  items: UsageReportItem[];
+}
+
+export interface AlertRecord {
+  alert_id: string;
+  severity: string;
+  message?: string;
+  count?: number;
+}
+
+export interface TraceSpan {
+  span_id: string;
+  trace_id: string;
+  parent_span_id: string | null;
+  name: string;
+  status: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  duration_ms?: number | null;
+  attributes?: Record<string, unknown>;
+}
+
+export interface TraceResult {
+  trace_id: string;
+  spans: TraceSpan[];
+}

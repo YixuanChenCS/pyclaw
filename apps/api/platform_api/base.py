@@ -83,6 +83,31 @@ class PlatformAPI:
     async def get_operability_snapshot(self) -> dict[str, object]:
         raise NotImplementedError
 
+    async def record_audit_log(self, **kwargs) -> dict[str, object] | None:
+        raise NotImplementedError
+
+    async def list_audit_logs(
+        self,
+        *,
+        run_id: str | None = None,
+        limit: int = 100,
+    ) -> Sequence[dict[str, object]]:
+        raise NotImplementedError
+
+    async def get_trace(self, trace_id: str) -> dict[str, object] | None:
+        raise NotImplementedError
+
+    async def get_usage_report(
+        self,
+        *,
+        group_by: str = "workspace_id",
+        limit: int = 100,
+    ) -> dict[str, object]:
+        raise NotImplementedError
+
+    async def list_alerts(self) -> Sequence[dict[str, object]]:
+        raise NotImplementedError
+
     async def list_approvals(
         self,
         *,

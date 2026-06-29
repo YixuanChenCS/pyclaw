@@ -2,16 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PyclawApi } from "./api";
 import type {
   ApprovalRecord,
+  AlertRecord,
   ArtifactDetail,
+  AuditLogRecord,
   HealthResult,
   RepoInsightsResult,
   RunCreateRequest,
   RunEvent,
   RunListFilters,
   RunResult,
+  UsageReport,
 } from "./types";
 import { ApprovalPanel } from "./components/ApprovalPanel";
 import { ArtifactViewer } from "./components/ArtifactViewer";
+import { ObservabilityPanel } from "./components/ObservabilityPanel";
 import { RepoInsights } from "./components/RepoInsights";
 import { RunsList } from "./components/RunsList";
 import { RunTimeline } from "./components/RunTimeline";
@@ -30,6 +34,9 @@ export function App() {
   const [events, setEvents] = useState<RunEvent[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactDetail[]>([]);
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
+  const [usage, setUsage] = useState<UsageReport | null>(null);
+  const [alerts, setAlerts] = useState<AlertRecord[]>([]);
   const [selectedDiffId, setSelectedDiffId] = useState<string | null>(null);
   const [selectedLogId, setSelectedLogId] = useState<string | null>(null);
   const [runFilters, setRunFilters] = useState<RunListFilters>({ search: "", status: "all" });
@@ -43,6 +50,7 @@ export function App() {
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [decidingId, setDecidingId] = useState<string | null>(null);
   const [checkingHealth, setCheckingHealth] = useState(false);
+  const [loadingObservability, setLoadingObservability] = useState(false);
   const [loadingRepoInsights, setLoadingRepoInsights] = useState(false);
   const [streamState, setStreamState] = useState("idle");
   const [error, setError] = useState<string | null>(null);
@@ -229,6 +237,25 @@ export function App() {
     }
   }, [api]);
 
+  const refreshObservability = useCallback(async () => {
+    setLoadingObservability(true);
+    setError(null);
+    try {
+      const [nextAuditLogs, nextUsage, nextAlerts] = await Promise.all([
+        api.listAuditLogs(selectedRun?.run_id ?? null),
+        api.getUsageReport("workspace_id"),
+        api.listAlerts(),
+      ]);
+      setAuditLogs(nextAuditLogs);
+      setUsage(nextUsage);
+      setAlerts(nextAlerts);
+    } catch (error_) {
+      setError(error_ instanceof Error ? error_.message : String(error_));
+    } finally {
+      setLoadingObservability(false);
+    }
+  }, [api, selectedRun?.run_id]);
+
   const cancelRun = useCallback(
     async (run: RunResult) => {
       setCancellingRunId(run.run_id);
@@ -259,6 +286,10 @@ export function App() {
   useEffect(() => {
     void refreshHealth();
   }, [refreshHealth]);
+
+  useEffect(() => {
+    void refreshObservability();
+  }, [refreshObservability]);
 
   useEffect(() => {
     if (selectedRun) {
@@ -392,6 +423,14 @@ export function App() {
           />
           <ApprovalPanel approvals={approvals} decidingId={decidingId} onDecision={decideApproval} />
           <SystemHealthPanel health={health} checkingHealth={checkingHealth} onRefreshHealth={refreshHealth} />
+          <ObservabilityPanel
+            auditLogs={auditLogs}
+            usage={usage}
+            alerts={alerts}
+            loading={loadingObservability}
+            selectedRunId={selectedRun?.run_id ?? null}
+            onRefresh={refreshObservability}
+          />
         </div>
       </div>
     </main>

@@ -1,12 +1,16 @@
 import type {
   ApprovalRecord,
+  AlertRecord,
   ArtifactDetail,
+  AuditLogRecord,
   HealthResult,
   RepoInsightsResult,
   RunAccepted,
   RunCreateRequest,
   RunEvent,
   RunResult,
+  TraceResult,
+  UsageReport,
 } from "./types";
 
 export interface ApiConfig {
@@ -109,6 +113,27 @@ export class PyclawApi {
 
   async getHealth(): Promise<HealthResult> {
     return this.request<HealthResult>("/health");
+  }
+
+  async listAuditLogs(runId?: string | null): Promise<AuditLogRecord[]> {
+    const params = new URLSearchParams({ limit: "25" });
+    if (runId) {
+      params.set("run_id", runId);
+    }
+    return this.request<AuditLogRecord[]>(`/audit-logs?${params.toString()}`);
+  }
+
+  async getUsageReport(groupBy = "workspace_id"): Promise<UsageReport> {
+    const params = new URLSearchParams({ group_by: groupBy, limit: "10" });
+    return this.request<UsageReport>(`/usage?${params.toString()}`);
+  }
+
+  async listAlerts(): Promise<AlertRecord[]> {
+    return this.request<AlertRecord[]>("/alerts");
+  }
+
+  async getTrace(traceId: string): Promise<TraceResult> {
+    return this.request<TraceResult>(`/traces/${encodeURIComponent(traceId)}`);
   }
 
   async getRunRepoInsights(runId: string): Promise<RepoInsightsResult> {

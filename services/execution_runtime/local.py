@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 import re
-from typing import AsyncIterator, Sequence
+from typing import AsyncIterator, Mapping, Sequence
 
 from packages.provider_adapters import DeploymentAdapter
 from packages.shared_types import (
@@ -23,6 +24,7 @@ from packages.shared_types import (
     EventType,
     HealthCheckResult,
     InvalidRunStateError,
+    JSONValue,
     LockLease,
     PatchProposal,
     RecoveryOption,
@@ -42,6 +44,7 @@ from packages.shared_types import (
     build_run_status_event,
     utc_now,
 )
+from services.ops_observability import OpsObservabilityService
 
 from .command import LocalCommandExecutor
 from .events import validate_next_event_sequence
@@ -49,6 +52,8 @@ from .patch import LocalPatchApplier
 from .service import ExecutionRuntimeService
 from .sqlite_store import SQLiteExecutionRuntimeRepository
 from .state_machine import TERMINAL_RUN_STATUSES
+
+_LOGGER = logging.getLogger("pyclaw.execution_runtime")
 
 
 class LocalExecutionRuntimeService(ExecutionRuntimeService):
@@ -63,6 +68,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
         repo_store: RepoStore | None = None,
         workspace_lock_manager: WorkspaceLockManager | None = None,
         deployment_adapter: DeploymentAdapter | None = None,
+        observability: OpsObservabilityService | None = None,
         db_path: str | Path | None = None,
         stream_poll_interval: float = 0.05,
     ) -> None:
@@ -73,6 +79,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
         self._repo_store = repo_store
         self._workspace_lock_manager = workspace_lock_manager
         self._deployment_adapter = deployment_adapter
+        self._observability = observability
         self._stream_poll_interval = stream_poll_interval
         self._startup_lock = asyncio.Lock()
         self._started = False
@@ -84,6 +91,9 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
     def repository(self) -> SQLiteExecutionRuntimeRepository:
         return self._repository
 
+    def set_observability(self, observability: OpsObservabilityService | None) -> None:
+        self._observability = observability
+
     async def enqueue_run(self, request: RunRequest) -> str:
         await self._ensure_started()
         run = Run(
@@ -92,7 +102,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             session_id=request.session_id,
             prompt=request.prompt,
         )
-        await self._repository.create_run_idempotent(
+        created = await self._repository.create_run_idempotent(
             run,
             events=(
                 build_run_status_event(run, EventType.RUN_CREATED),
@@ -100,6 +110,9 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             ),
             request_fingerprint=json.dumps(request.to_dict(), sort_keys=True),
         )
+        if created:
+            for event in await self._repository.list_events(run.run_id):
+                await self._publish_event(event)
         return str(run.run_id)
 
     async def cancel_run(self, run_id: str, reason: str | None = None) -> None:
@@ -110,7 +123,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             raise EntityNotFoundError("run", run_id)
 
         if run.status == RunStatus.QUEUED:
-            await self._repository.update_run_status(
+            await self._update_run_status(
                 run.run_id,
                 RunStatus.CANCELLED,
                 event_type=EventType.RUN_CANCELLED,
@@ -136,7 +149,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             )
 
         if run.status != RunStatus.CANCELLING:
-            await self._repository.update_run_status(
+            await self._update_run_status(
                 run.run_id,
                 RunStatus.CANCELLING,
                 message=reason or "Cancellation requested.",
@@ -199,11 +212,17 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
 
     async def claim_next_run(self, worker_id: str, lease_seconds: int) -> Run | None:
         await self._ensure_started()
-        return await self._repository.claim_next_run(worker_id, lease_seconds)
+        run = await self._repository.claim_next_run(worker_id, lease_seconds)
+        if run is not None:
+            await self._publish_latest_event(run.run_id, event_type=EventType.RUN_STARTED)
+        return run
 
     async def claim_run(self, run_id: str, worker_id: str, lease_seconds: int) -> Run | None:
         await self._ensure_started()
-        return await self._repository.claim_run(run_id, worker_id, lease_seconds)
+        run = await self._repository.claim_run(run_id, worker_id, lease_seconds)
+        if run is not None:
+            await self._publish_latest_event(run.run_id, event_type=EventType.RUN_STARTED)
+        return run
 
     async def execute_command(self, request: CommandRequest) -> CommandResult:
         await self._ensure_started()
@@ -231,7 +250,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
         workspace = await self._get_workspace(run)
         executor = LocalCommandExecutor(workspace.root_path)
 
-        await self._repository.append_event_with_sequence(
+        await self._append_event_with_sequence(
             run.run_id,
             build_run_event(
                 run_id=run.run_id,
@@ -268,7 +287,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
         elif result.exit_code not in (None, 0):
             event_type = EventType.COMMAND_FAILED
 
-        await self._repository.append_event_with_sequence(
+        await self._append_event_with_sequence(
             run.run_id,
             build_run_event(
                 run_id=run.run_id,
@@ -315,7 +334,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
         workspace = await self._get_workspace(run)
         await self._capture_patch_snapshots(workspace.root_path, proposal)
         applier = LocalPatchApplier(workspace.root_path)
-        await self._repository.append_event_with_sequence(
+        await self._append_event_with_sequence(
             run.run_id,
             build_run_event(
                 run_id=run.run_id,
@@ -329,7 +348,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
         try:
             changed_paths = applier.apply(proposal)
         except ErrorCodeContractError as exc:
-            await self._repository.append_event_with_sequence(
+            await self._append_event_with_sequence(
                 run.run_id,
                 build_run_event(
                     run_id=run.run_id,
@@ -345,7 +364,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             )
             raise
         except Exception as exc:
-            await self._repository.append_event_with_sequence(
+            await self._append_event_with_sequence(
                 run.run_id,
                 build_run_event(
                     run_id=run.run_id,
@@ -373,7 +392,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             uri=",".join(changed_paths) if changed_paths else None,
         )
         await self._repository.create_artifact(artifact)
-        await self._repository.append_event_with_sequence(
+        await self._append_event_with_sequence(
             run.run_id,
             build_run_event(
                 run_id=run.run_id,
@@ -387,7 +406,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
                 },
             ),
         )
-        await self._repository.append_event_with_sequence(
+        await self._append_event_with_sequence(
             run.run_id,
             build_run_event(
                 run_id=run.run_id,
@@ -474,7 +493,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             rollback_task_id=typed_task_id,
         )
         await self._repository.upsert_recovery_status(recovery)
-        await self._repository.append_event_with_sequence(
+        await self._append_event_with_sequence(
             typed_run_id,
             build_run_event(
                 run_id=typed_run_id,
@@ -559,7 +578,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             payload["artifact_ids"] = [str(artifact.artifact_id) for artifact in result.artifacts]
 
         message = result.summary or result.error_message
-        await self._repository.update_run_status(
+        await self._update_run_status(
             run.run_id,
             result.status,
             message=message,
@@ -580,7 +599,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
                 f"Cannot resume run {run.run_id} in status {run.status.value}"
             )
 
-        await self._repository.update_run_status(
+        await self._update_run_status(
             run.run_id,
             RunStatus.RUNNING,
             event_type=EventType.RUN_STATUS_CHANGED,
@@ -677,6 +696,56 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             await self._repository.recover_stale_runs(utc_now())
             self._started = True
 
+    async def _append_event_with_sequence(self, run_id: RunId | str, event: RunEvent) -> RunEvent:
+        persisted = await self._repository.append_event_with_sequence(run_id, event)
+        await self._publish_event(persisted)
+        return persisted
+
+    async def _update_run_status(
+        self,
+        run_id: RunId | str,
+        status: RunStatus,
+        *,
+        event_type: EventType | None = None,
+        message: str | None = None,
+        payload: Mapping[str, JSONValue] | None = None,
+    ) -> tuple[Run, RunEvent]:
+        updated, event = await self._repository.update_run_status(
+            run_id,
+            status,
+            event_type=event_type,
+            message=message,
+            payload=payload,
+        )
+        await self._publish_event(event)
+        return updated, event
+
+    async def _publish_event(self, event: RunEvent) -> None:
+        if self._observability is None:
+            return
+        try:
+            await self._observability.publish_event(event)
+        except Exception:
+            _LOGGER.warning(
+                "failed to publish runtime event to observability",
+                extra={"run_id": str(event.run_id), "event_id": str(event.event_id)},
+                exc_info=True,
+            )
+
+    async def _publish_latest_event(
+        self,
+        run_id: RunId | str,
+        *,
+        event_type: EventType | None = None,
+    ) -> None:
+        events = await self._repository.list_events(run_id)
+        if not events:
+            return
+        event = events[-1]
+        if event_type is not None and event.event_type != event_type:
+            return
+        await self._publish_event(event)
+
     async def _get_workspace(self, run: Run) -> Workspace:
         if self._repo_store is None:
             raise ErrorCodeContractError(
@@ -702,7 +771,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             return
 
         try:
-            await self._repository.update_run_status(
+            await self._update_run_status(
                 run.run_id,
                 RunStatus.CANCELLED,
                 event_type=EventType.RUN_CANCELLED,
@@ -910,7 +979,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
         )
         await self._repository.upsert_recovery_status(recovery)
         if run.status != RunStatus.NEEDS_RECOVERY:
-            await self._repository.update_run_status(
+            await self._update_run_status(
                 run_id,
                 RunStatus.NEEDS_RECOVERY,
                 event_type=EventType.RUN_NEEDS_RECOVERY,
