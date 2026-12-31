@@ -21,7 +21,7 @@ export function RunTimeline({ run, events, streamState, cancelling, filter, onFi
     : events;
 
   return (
-    <section className="pane timeline-pane" aria-label="Timeline">
+    <section className={`pane timeline-pane ${run?.status === "running" ? "is-running" : ""}`} aria-label="Timeline">
       <div className="pane-header">
         <div>
           <h2>Execution timeline</h2>

@@ -13,6 +13,7 @@ import type {
   RunResult,
   UsageReport,
 } from "./types";
+import { AgentPresence } from "./components/AgentPresence";
 import { CreateRunForm } from "./components/CreateRunForm";
 import { ApprovalPanel } from "./components/ApprovalPanel";
 import { ArtifactViewer } from "./components/ArtifactViewer";
@@ -56,6 +57,7 @@ export function App() {
   const [streamState, setStreamState] = useState("idle");
   const [error, setError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState("changes");
+  const [motionEnabled, setMotionEnabled] = useState(() => localStorage.getItem("pyclaw.dashboard.motion") !== "off");
   const [showConnection, setShowConnection] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -345,10 +347,15 @@ export function App() {
   }, [api, selectedRun?.run_id, detailLoadedRunId, refreshRunSideData]);
 
   return (
-    <main className="dashboard-shell">
+    <main className={`dashboard-shell ${motionEnabled ? "" : "motion-paused"}`}>
+      <div className="ambient-field" aria-hidden="true"><span /><span /></div>
       <header className="topbar">
         <a className="brand" href="#"><span className="brand-mark">⌘</span><strong>pyclaw<span className="brand-label"> / agent workspace</span></strong></a>
         <div className="topbar-actions">
+          <button className="motion-toggle" type="button" aria-pressed={motionEnabled} title="切换界面装饰动效" onClick={() => {
+            setMotionEnabled(!motionEnabled);
+            localStorage.setItem("pyclaw.dashboard.motion", motionEnabled ? "off" : "on");
+          }}>{motionEnabled ? "◉" : "○"}<span>动效{motionEnabled ? "开启" : "关闭"}</span></button>
           <span className={`connection-status ${health?.status === "ready" ? "online" : ""}`}><i />{health?.status === "ready" ? "API connected" : "API not ready"}</span>
           <button type="button" className="settings-button" aria-expanded={showConnection} onClick={() => setShowConnection(!showConnection)}>⚙ Connection</button>
         </div>
@@ -377,11 +384,16 @@ export function App() {
         />
         <div className="agent-column">
           <section className="welcome-panel">
-            <div className="eyebrow"><span className="spark">✳</span> YOUR LOCAL CODING AGENT</div>
-            <h1>Make your next<br /><span>commit happen.</span></h1>
-            <p>从一个想法开始。让 agent 理解代码、完成修改，并验证结果。</p>
+            <div className="welcome-heading">
+              <div className="welcome-copy">
+                <div className="eyebrow"><span className="spark">✳</span> LOCAL FIRST. BUILT TO SHIP.</div>
+                <h1>Less friction.<br /><span>More creation.</span></h1>
+                <p>把想法变成代码，让每一步都有迹可循。</p>
+              </div>
+              <AgentPresence status={selectedRun?.status} />
+            </div>
             <CreateRunForm creating={creatingRun} onCreate={createRun} />
-            <div className="workflow-caption"><span>01 理解仓库</span><i>→</i><span>02 修改代码</span><i>→</i><span>03 运行验证</span></div>
+            <div className="workflow-caption"><span><b>01</b> 理解仓库</span><i>→</i><span><b>02</b> 修改代码</span><i>→</i><span><b>03</b> 运行验证</span></div>
           </section>
         <RunTimeline
           run={selectedRun}
