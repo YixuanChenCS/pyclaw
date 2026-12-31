@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from packages.shared_types.timeouts import ExecutionTimeout
 from dataclasses import replace
 import hashlib
 from pathlib import Path
@@ -23,7 +24,7 @@ from packages.shared_types import (
 from services.execution_runtime.service import ExecutionRuntimeService
 from services.repo_intelligence.service import RepoIntelligenceService
 
-from .models import AgentAction, AgentActionType, AgentRunOutcome, AgentSession, AgentSessionPhase, AgentVerification
+from .models import AgentAction, AgentActionType, AgentRunOutcome, AgentSession, AgentSessionPhase, AgentVerification, PatchReview
 from .post_apply import PostApplyValidationFailure, build_post_apply_candidates, run_post_apply_validators
 from .reducer import (
     clear_pending_action,
@@ -194,6 +195,8 @@ class AgentCoreCoordinator:
                 )
                 try:
                     await self._execution_runtime.finalize_run(str(current_session.run_id), run_result)
+                except ExecutionTimeout:
+                    raise
                 except Exception as exc:
                     failed_session = record_failure(
                         current_session,
@@ -249,6 +252,7 @@ class AgentCoreCoordinator:
         approved: bool,
         reviewer: str | None = None,
         comment: str | None = None,
+        decision_recorded: bool = False,
     ) -> AgentRunOutcome:
         session = await self._load_session(run_id)
         action = session.pending_action
@@ -258,7 +262,7 @@ class AgentCoreCoordinator:
             raise AgentStateValidationError("resume_after_approval requires a pending approval id")
 
         record_approval_decision = getattr(self._execution_runtime, "record_approval_decision", None)
-        if callable(record_approval_decision):
+        if callable(record_approval_decision) and not decision_recorded:
             await record_approval_decision(
                 ApprovalDecision(
                     approval_id=session.pending_approval_id,
@@ -326,8 +330,30 @@ class AgentCoreCoordinator:
             if patch_action.patch_diff is None or not patch_action.patch_diff.strip():
                 try:
                     patch_action = await self._agent_core.generate_patch(session, patch_intent)
+                except ExecutionTimeout:
+                    raise
                 except Exception as exc:
                     failure_code = getattr(exc, "failure_code", None)
+                    verified_paths = {
+                        path for verification in session.verification_history
+                        if verification.exit_code == 0
+                        and verification.kind in {"targeted_pytest", "fallback_pytest"}
+                        for path in verification.changed_files
+                    }
+                    if (failure_code == "no_changes" and session.prior_artifacts
+                            and patch_intent.target_files
+                            and set(patch_intent.target_files).issubset(verified_paths)):
+                        # A previous repair can satisfy a later planned patch. Verify
+                        # again before continuing; a fresh no-op still fails below.
+                        updated = record_action_success(session, patch_intent)
+                        updated, outcome = await self._run_post_patch_verification(
+                            updated, trigger_action=patch_intent,
+                            review=PatchReview(accepted=True, reason="Existing repair revalidated",
+                                               changed_files=patch_intent.target_files),
+                            applied_artifacts=applied_artifacts,
+                        )
+                        await self._persist_session(updated)
+                        return updated, outcome
                     if self._should_retry_patch_failure(failure_code, retry_count, seen_failure_codes):
                         seen_failure_codes.add(failure_code)
                         retry_count += 1
@@ -362,6 +388,8 @@ class AgentCoreCoordinator:
 
             try:
                 review = await self._agent_core.review_patch(session, patch_action)
+            except ExecutionTimeout:
+                raise
             except Exception as exc:
                 failure_code = getattr(exc, "failure_code", None)
                 if self._should_retry_patch_failure(failure_code, retry_count, seen_failure_codes):
@@ -457,6 +485,8 @@ class AgentCoreCoordinator:
 
         try:
             artifact = await self._execution_runtime.apply_patch(str(session.run_id), proposal)
+        except ExecutionTimeout:
+            raise
         except Exception as exc:
             recovery_outcome = await self._runtime_recovery_outcome(session, patch_action, applied_artifacts)
             if recovery_outcome is not None:
@@ -540,6 +570,8 @@ class AgentCoreCoordinator:
         if not command_action.command_argv:
             try:
                 command_action = await self._agent_core.generate_command(session, action)
+            except ExecutionTimeout:
+                raise
             except Exception as exc:
                 failed_session = record_failure(
                     session,
@@ -568,6 +600,10 @@ class AgentCoreCoordinator:
 
         try:
             result = await self._execution_runtime.execute_command(request)
+            if result.timed_out:
+                raise ExecutionTimeout("Command exceeded its time limit")
+        except ExecutionTimeout:
+            raise
         except Exception as exc:
             recovery_outcome = await self._runtime_recovery_outcome(
                 session,
@@ -763,6 +799,10 @@ class AgentCoreCoordinator:
 
         try:
             result = await self._execution_runtime.execute_command(request)
+            if result.timed_out:
+                raise ExecutionTimeout("Command exceeded its time limit")
+        except ExecutionTimeout:
+            raise
         except Exception as exc:
             recovery_outcome = await self._runtime_recovery_outcome(
                 session,
@@ -909,6 +949,8 @@ class AgentCoreCoordinator:
                     target_paths=impact.impacted_paths or changed_files,
                 )
             )
+        except ExecutionTimeout:
+            raise
         except Exception as exc:
             return self._append_warning(
                 session,
@@ -952,11 +994,15 @@ class AgentCoreCoordinator:
         symbol_matches = ()
         try:
             symbol_matches = await self._search_failure_symbols(workspace, session, action, result)
+        except ExecutionTimeout:
+            raise
         except Exception as exc:
             warnings.append(f"repo_intelligence symbol search after command failure failed: {exc}")
 
         try:
             impact = await self._repo_intelligence.analyze_impact(workspace, target_paths)
+        except ExecutionTimeout:
+            raise
         except Exception as exc:
             warnings.append(f"repo_intelligence impact analysis after command failure failed: {exc}")
             impact = None
@@ -978,6 +1024,8 @@ class AgentCoreCoordinator:
                     target_paths=context_target_paths,
                 )
             )
+        except ExecutionTimeout:
+            raise
         except Exception as exc:
             return self._append_warning(
                 session,
@@ -1011,6 +1059,10 @@ class AgentCoreCoordinator:
         )
 
     async def _ensure_runtime_run_active(self, session: AgentSession) -> None:
+        assert_owned = getattr(self._execution_runtime, "assert_worker_ownership", None)
+        if getattr(self._execution_runtime, "worker_id", None) is not None:
+            await assert_owned(str(session.run_id))
+            return
         claim_run = getattr(self._execution_runtime, "claim_run", None)
         if not callable(claim_run):
             return
@@ -1131,7 +1183,7 @@ class AgentCoreCoordinator:
         )
         digest = hashlib.sha1(signature_input.encode("utf-8")).hexdigest()[:12]
         prefix = "verification"
-        if command_argv[0:3] == ("python", "-m", "py_compile"):
+        if len(command_argv) >= 3 and command_argv[1:3] == ("-m", "py_compile"):
             prefix = "py_compile"
         elif len(command_argv) >= 3 and command_argv[1:3] == ("-m", "pytest"):
             prefix = "pytest"

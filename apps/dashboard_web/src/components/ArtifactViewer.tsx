@@ -56,7 +56,7 @@ export function ArtifactViewer({
             {selected.download_uri && <a href={downloadHref(apiBaseUrl, selected.download_uri)}>Download</a>}
           </div>
           <pre className={`artifact-content ${title.toLowerCase() === "diff" ? "diff-content" : ""}`}>
-            {artifactText(selected)}
+            {title.toLowerCase() === "diff" ? artifactText(selected).split("\n").map((line, index) => <span key={index} className={`diff-line ${line.startsWith("+") ? "addition" : line.startsWith("-") ? "deletion" : line.startsWith("@@") ? "hunk" : ""}`}>{line}{"\n"}</span>) : artifactText(selected)}
           </pre>
         </>
       ) : fallbackText ? (

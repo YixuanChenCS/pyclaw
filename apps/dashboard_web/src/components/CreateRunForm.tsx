@@ -38,7 +38,7 @@ export function CreateRunForm({ creating, onCreate }: CreateRunFormProps) {
       }}
     >
       <label>
-        Workspace
+        工作目录
         <input
           value={workspacePath}
           onChange={(event) => setWorkspacePath(event.target.value)}
@@ -47,17 +47,17 @@ export function CreateRunForm({ creating, onCreate }: CreateRunFormProps) {
         />
       </label>
       <label>
-        Prompt
+        你想完成什么？
         <textarea
           value={prompt}
           onChange={(event) => setPrompt(event.target.value)}
-          placeholder="Describe the run"
+          placeholder="修复一个 bug、实现新功能，或者为这段代码补上测试…"
           required
-          rows={3}
+          rows={4}
         />
       </label>
-      <label>
-        File selections
+      <details className="target-options"><summary>限定修改文件 <span>可选</span></summary><label>
+        文件路径
         <textarea
           value={targetPaths}
           onChange={(event) => setTargetPaths(event.target.value)}
@@ -65,8 +65,9 @@ export function CreateRunForm({ creating, onCreate }: CreateRunFormProps) {
           rows={2}
         />
       </label>
-      <button type="submit" disabled={creating || !workspacePath.trim() || !prompt.trim()}>
-        {creating ? "Creating..." : "Create Run"}
+      </details>
+      <button className="primary-button" type="submit" disabled={creating || !workspacePath.trim() || !prompt.trim()}>
+        {creating ? "正在提交…" : "启动任务  ↗"}
       </button>
     </form>
   );

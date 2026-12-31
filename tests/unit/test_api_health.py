@@ -7,7 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from apps._local_support import NoopObservabilityService
-from apps.api import create_app, create_platform_api
+from apps.api import create_app
+from apps.api.platform_api.adapter import create_platform_api
 from packages.shared_types import HealthCheckResult
 from services.agent_core import LocalAgentCoreService
 from services.execution_runtime import LocalExecutionRuntimeService, SQLiteExecutionRuntimeRepository

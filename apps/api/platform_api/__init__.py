@@ -1,16 +1,13 @@
-from .adapter import (
-    LocalPlatformAPIAdapter,
-    create_local_platform_api_from_config,
-    create_local_platform_api_from_env,
-    create_platform_api,
-)
+"""Platform API contracts and adapter types.
+
+Service factories are imported directly from ``.adapter``.
+"""
+
+from .adapter import LocalPlatformAPIAdapter
 from .base import ArtifactDownload, PlatformAPI
 
 __all__ = [
     "ArtifactDownload",
     "LocalPlatformAPIAdapter",
     "PlatformAPI",
-    "create_local_platform_api_from_config",
-    "create_local_platform_api_from_env",
-    "create_platform_api",
 ]

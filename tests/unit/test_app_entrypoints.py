@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from apps.api import (
+from apps.api.platform_api.adapter import (
     create_local_platform_api_from_config,
     create_local_platform_api_from_env,
     create_platform_api,
@@ -22,6 +22,7 @@ from apps.cli import (
 )
 from packages.shared_types import (
     ApprovalDecision,
+    ApprovalRequest,
     FileSummary,
     RepoContextResult,
     RunRequest,
@@ -271,7 +272,7 @@ class TestAppEntrypoints(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(replayed.sequence, 2)
 
-    async def test_platform_api_submit_approval_resumes_through_coordinator(self):
+    async def test_platform_api_submit_approval_only_persists_decision(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             workspace = Workspace(root_path=tmpdir)
@@ -286,6 +287,10 @@ class TestAppEntrypoints(unittest.IsolatedAsyncioTestCase):
                 )
             )
             approval_id = "approval_test"
+            await runtime.claim_next_run("test-worker", 30)
+            await runtime.request_approval(run_id, ApprovalRequest(
+                approval_id=approval_id, run_id=run_id, reason="Approve",
+            ))
             agent_core = LocalAgentCoreService()
             await repository.save_agent_session(
                 agent_core.create_session(
@@ -317,7 +322,11 @@ class TestAppEntrypoints(unittest.IsolatedAsyncioTestCase):
                 )
             )
 
-        self.assertEqual(coordinator.calls, [(run_id, True, "api-user", None)])
+            saved = await repository.get_approval(approval_id)
+            self.assertTrue(saved.approved)
+            self.assertEqual(saved.reviewer, "api-user")
+            self.assertEqual((await repository.get_run(run_id)).status, RunStatus.WAITING_FOR_APPROVAL)
+        self.assertEqual(coordinator.calls, [])
 
     async def test_platform_api_health_aggregates_runtime_health(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -420,8 +429,8 @@ class TestAppEntrypoints(unittest.IsolatedAsyncioTestCase):
         )()
         fake_config = LocalAgentRunnerConfig()
 
-        with patch("apps.api.app.resolve_local_agent_runner_config", return_value=fake_config):
-            with patch("apps.api.app.build_local_agent_runner_stack", return_value=fake_stack):
+        with patch("apps.api.platform_api.adapter.resolve_local_agent_runner_config", return_value=fake_config):
+            with patch("apps.api.platform_api.adapter.build_local_agent_runner_stack", return_value=fake_stack):
                 api = create_local_platform_api_from_env()
 
         self.assertIsNotNone(api)
@@ -441,7 +450,7 @@ class TestAppEntrypoints(unittest.IsolatedAsyncioTestCase):
         )()
         config = LocalAgentRunnerConfig()
 
-        with patch("apps.api.app.build_local_agent_runner_stack", return_value=fake_stack) as mocked_build:
+        with patch("apps.api.platform_api.adapter.build_local_agent_runner_stack", return_value=fake_stack) as mocked_build:
             api = create_local_platform_api_from_config(config)
 
         self.assertIsNotNone(api)
@@ -462,8 +471,8 @@ class TestAppEntrypoints(unittest.IsolatedAsyncioTestCase):
         )()
         fake_config = LocalAgentRunnerConfig()
 
-        with patch("apps.api.app.resolve_local_agent_runner_config", return_value=fake_config):
-            with patch("apps.api.app.build_local_agent_runner_stack", return_value=fake_stack) as mocked_build:
+        with patch("apps.api.platform_api.adapter.resolve_local_agent_runner_config", return_value=fake_config):
+            with patch("apps.api.platform_api.adapter.build_local_agent_runner_stack", return_value=fake_stack) as mocked_build:
                 api = create_local_platform_api_from_env()
 
         self.assertIsNotNone(api)

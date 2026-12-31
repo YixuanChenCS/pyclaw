@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -77,7 +79,7 @@ _VERIFICATION_IGNORED_SUFFIXES = (
     "_pb2_grpc.py",
 )
 DEFAULT_TARGETED_TEST_ROOTS = ("tests/unit",)
-DEFAULT_TARGETED_TEST_COMMAND_PREFIX = ("python", "-m", "pytest")
+DEFAULT_TARGETED_TEST_COMMAND_PREFIX = (sys.executable, "-m", "pytest")
 MAX_VERIFICATION_ATTEMPTS_PER_SIGNATURE = 3
 
 
@@ -401,7 +403,7 @@ class LocalAgentCoreService(AgentCoreService):
         )
         if not patch_diff.strip():
             raise AgentPatchGenerationError(
-                "schema_invalid",
+                "no_changes",
                 "Structured edit intent did not produce any file changes",
             )
         return patch_diff
@@ -463,7 +465,7 @@ class LocalAgentCoreService(AgentCoreService):
             AgentVerification(
                 kind="py_compile",
                 verification_level="syntax_only",
-                command_argv=("python", "-m", "py_compile", *eligible_python_files),
+                command_argv=(sys.executable, "-m", "py_compile", *eligible_python_files),
                 changed_files=eligible_python_files,
             )
         ]
@@ -586,7 +588,10 @@ class LocalAgentCoreService(AgentCoreService):
                     AgentAction(
                         type=AgentActionType.REQUEST_APPROVAL,
                         reason="Automatic verification failed repeatedly with the same signature",
-                        approval_message=latest_failure.message,
+                        approval_message=(
+                            "Automatic verification failed repeatedly with the same signature. "
+                            f"Last failure: {latest_failure.message}"
+                        ),
                         approval_risk_reason="Automatic verification retried the same failure signature too many times",
                     ),
                 )
@@ -669,6 +674,8 @@ class LocalAgentCoreService(AgentCoreService):
         session: AgentSession,
         verification: AgentVerification,
     ) -> tuple[str, ...]:
+        if verification.changed_files:
+            return verification.changed_files
         repo_context = session.repo_context
         if repo_context is not None and repo_context.file_summaries:
             paths = tuple(item.path for item in repo_context.file_summaries if item.path)

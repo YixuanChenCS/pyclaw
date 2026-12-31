@@ -9,8 +9,6 @@ def pytest_collection_modifyitems(config, items):
     layer_markers = {
         "unit": pytest.mark.unit,
         "integration": pytest.mark.integration,
-        "optional": pytest.mark.optional,
-        "online": pytest.mark.online,
     }
 
     for item in items:

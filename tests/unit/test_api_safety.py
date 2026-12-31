@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from apps.api import APIConfig, create_app
-from apps.api.app import ArtifactDetailResponse
+from apps.api.schemas import ArtifactDetailResponse
 from packages.shared_types import ApprovalRecord, EventType, RunEvent, RunResult, RunStatus, new_approval_id, new_event_id, new_run_id
 
 

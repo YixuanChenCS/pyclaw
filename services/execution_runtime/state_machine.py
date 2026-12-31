@@ -32,6 +32,7 @@ ALLOWED_RUN_TRANSITIONS: dict[RunStatus, frozenset[RunStatus]] = {
     ),
     RunStatus.WAITING_FOR_APPROVAL: frozenset(
         {
+            RunStatus.QUEUED,
             RunStatus.RUNNING,
             RunStatus.NEEDS_RECOVERY,
             RunStatus.CANCELLING,

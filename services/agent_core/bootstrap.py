@@ -7,6 +7,7 @@ import shlex
 from typing import Any, Mapping, Sequence
 
 import yaml
+from packages.shared_types.timeouts import positive_seconds
 
 from packages.provider_adapters import LiteLLMProvider
 from packages.provider_adapters import DeploymentAdapter
@@ -33,7 +34,11 @@ PROVIDER_API_KEY_ENV_VARS = {
 class AgentCoreModelConfig:
     provider: str = "litellm"
     model: str = "openai/gpt-4o-mini"
+    request_timeout_seconds: float = 120.0
     system_prompt: str = DEFAULT_AGENT_CORE_SYSTEM_PROMPT
+
+    def __post_init__(self):
+        positive_seconds(self.request_timeout_seconds, "request_timeout_seconds")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -43,6 +48,12 @@ class LocalAgentRunnerConfig:
     runtime_db_path: str = ".execution_runtime/runtime.sqlite3"
     stream_poll_interval: float = 0.05
     fallback_test_command: tuple[str, ...] = ()
+    command_timeout_seconds: float = 300.0
+    task_timeout_seconds: float = 1800.0
+
+    def __post_init__(self):
+        positive_seconds(self.command_timeout_seconds, "command_timeout_seconds")
+        positive_seconds(self.task_timeout_seconds, "task_timeout_seconds")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -58,89 +69,11 @@ class LocalAgentRunnerStack:
 def load_local_agent_runner_config_from_env(
     env: Mapping[str, str] | None = None,
 ) -> LocalAgentRunnerConfig:
-    source = env if env is not None else os.environ
-    return _config_from_payload(
-        {
-            "model": {
-                "provider": source.get("AGENT_CORE_MODEL_PROVIDER", "litellm"),
-                "model": source.get("AGENT_CORE_MODEL", "openai/gpt-4o-mini"),
-                "system_prompt": source.get(
-                    "AGENT_CORE_SYSTEM_PROMPT",
-                    DEFAULT_AGENT_CORE_SYSTEM_PROMPT,
-                ),
-            },
-            "api_keys": {
-                provider: source[env_var]
-                for provider, env_var in PROVIDER_API_KEY_ENV_VARS.items()
-                if source.get(env_var)
-            },
-            "runtime_db_path": source.get(
-                "EXECUTION_RUNTIME_DB_PATH",
-                ".execution_runtime/runtime.sqlite3",
-            ),
-            "stream_poll_interval": source.get(
-                "EXECUTION_RUNTIME_STREAM_POLL_INTERVAL",
-                0.05,
-            ),
-            "fallback_test_command": source.get("AGENT_CORE_FALLBACK_TEST_COMMAND"),
-        }
-    )
+    return _config_from_payload(_payload_from_env(env))
 
 
 def load_local_agent_runner_config_from_file(path: str | Path) -> LocalAgentRunnerConfig:
-    config_path = Path(path)
-    payload = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    if payload is None:
-        payload = {}
-    if not isinstance(payload, Mapping):
-        raise ValueError(f"Agent-core config file must contain a YAML mapping: {config_path}")
-
-    scoped = payload.get("agent_core", payload)
-    if not isinstance(scoped, Mapping):
-        raise ValueError(f"agent_core config must be a mapping in {config_path}")
-
-    runtime_payload = payload.get("execution_runtime", {})
-    if runtime_payload is None:
-        runtime_payload = {}
-    if not isinstance(runtime_payload, Mapping):
-        raise ValueError(f"execution_runtime config must be a mapping in {config_path}")
-
-    model_payload = scoped.get("model", {})
-    if model_payload is None:
-        model_payload = {}
-    if not isinstance(model_payload, Mapping):
-        raise ValueError(f"agent_core.model must be a mapping in {config_path}")
-    verification_payload = scoped.get("verification", {})
-    if verification_payload is None:
-        verification_payload = {}
-    if not isinstance(verification_payload, Mapping):
-        raise ValueError(f"agent_core.verification must be a mapping in {config_path}")
-
-    return _config_from_payload(
-        {
-            "model": {
-                "provider": model_payload.get("provider", scoped.get("provider")),
-                "model": model_payload.get("model", scoped.get("model")),
-                "system_prompt": model_payload.get(
-                    "system_prompt",
-                    scoped.get("system_prompt"),
-                ),
-            },
-            "api_keys": scoped.get("api_keys", {}),
-            "runtime_db_path": runtime_payload.get(
-                "db_path",
-                scoped.get("runtime_db_path"),
-            ),
-            "stream_poll_interval": runtime_payload.get(
-                "stream_poll_interval",
-                scoped.get("stream_poll_interval"),
-            ),
-            "fallback_test_command": verification_payload.get(
-                "fallback_test_command",
-                scoped.get("fallback_test_command"),
-            ),
-        }
-    )
+    return _config_from_payload(_payload_from_file(path))
 
 
 def find_local_agent_runner_config_file(
@@ -199,6 +132,7 @@ def build_model_client(config: AgentCoreModelConfig) -> ModelClient:
             provider=LiteLLMProvider(),
             model=config.model,
             system_prompt=config.system_prompt,
+            request_timeout_seconds=config.request_timeout_seconds,
         )
     raise ValueError(f"Unsupported agent-core model provider: {config.provider!r}")
 
@@ -223,6 +157,8 @@ def build_local_agent_runner_stack(
         repo_store=repo_store,
         deployment_adapter=deployment_adapter,
         stream_poll_interval=config.stream_poll_interval,
+        command_timeout_seconds=config.command_timeout_seconds,
+        task_timeout_seconds=config.task_timeout_seconds,
     )
     coordinator = AgentCoreCoordinator(
         agent_core=agent_core,
@@ -288,6 +224,7 @@ def _config_from_payload(payload: Mapping[str, Any]) -> LocalAgentRunnerConfig:
 
     return LocalAgentRunnerConfig(
         model=AgentCoreModelConfig(
+            request_timeout_seconds=positive_seconds(model_payload.get("request_timeout_seconds", 120), "request_timeout_seconds"),
             provider=str(model_payload.get("provider", "litellm")),
             model=str(model_payload.get("model", "openai/gpt-4o-mini")),
             system_prompt=str(
@@ -298,6 +235,8 @@ def _config_from_payload(payload: Mapping[str, Any]) -> LocalAgentRunnerConfig:
         runtime_db_path=str(runtime_db_path),
         stream_poll_interval=poll_interval,
         fallback_test_command=fallback_test_command,
+        command_timeout_seconds=positive_seconds(payload.get("command_timeout_seconds", 300), "command_timeout_seconds"),
+        task_timeout_seconds=positive_seconds(payload.get("task_timeout_seconds", 1800), "task_timeout_seconds"),
     )
 
 
@@ -356,6 +295,7 @@ def _payload_from_env(env: Mapping[str, str] | None) -> dict[str, Any]:
     model_payload = {
         key: value
         for key, value in (
+            ("request_timeout_seconds", source.get("AGENT_CORE_MODEL_TIMEOUT_SECONDS")),
             ("provider", source.get("AGENT_CORE_MODEL_PROVIDER")),
             ("model", source.get("AGENT_CORE_MODEL")),
             ("system_prompt", source.get("AGENT_CORE_SYSTEM_PROMPT")),
@@ -380,6 +320,9 @@ def _payload_from_env(env: Mapping[str, str] | None) -> dict[str, Any]:
     if source.get("AGENT_CORE_FALLBACK_TEST_COMMAND") is not None:
         payload["fallback_test_command"] = source["AGENT_CORE_FALLBACK_TEST_COMMAND"]
 
+    for key, variable in (("command_timeout_seconds", "EXECUTION_RUNTIME_COMMAND_TIMEOUT_SECONDS"), ("task_timeout_seconds", "AGENT_CORE_TASK_TIMEOUT_SECONDS")):
+        if source.get(variable) is not None:
+            payload[key] = source[variable]
     return payload
 
 
@@ -416,6 +359,7 @@ def _payload_from_file(path: str | Path) -> dict[str, Any]:
     normalized_model = {
         key: value
         for key, value in (
+            ("request_timeout_seconds", model_payload.get("request_timeout_seconds")),
             ("provider", model_payload.get("provider", scoped.get("provider"))),
             ("model", model_payload.get("model", scoped.get("model"))),
             ("system_prompt", model_payload.get("system_prompt", scoped.get("system_prompt"))),
@@ -445,6 +389,10 @@ def _payload_from_file(path: str | Path) -> dict[str, Any]:
     if fallback_test_command is not None:
         result["fallback_test_command"] = fallback_test_command
 
+    for key in ("command_timeout_seconds", "task_timeout_seconds"):
+        value = runtime_payload.get(key, scoped.get(key))
+        if value is not None:
+            result[key] = value
     return result
 
 
@@ -453,6 +401,7 @@ def _payload_from_cli_overrides(cli_overrides: Mapping[str, Any]) -> dict[str, A
     model_payload = {
         key: value
         for key, value in (
+            ("request_timeout_seconds", cli_overrides.get("model_timeout_seconds")),
             ("provider", cli_overrides.get("provider")),
             ("model", cli_overrides.get("model")),
             ("system_prompt", cli_overrides.get("system_prompt")),
@@ -478,6 +427,9 @@ def _payload_from_cli_overrides(cli_overrides: Mapping[str, Any]) -> dict[str, A
     if cli_overrides.get("fallback_test_command") is not None:
         result["fallback_test_command"] = cli_overrides["fallback_test_command"]
 
+    for key in ("command_timeout_seconds", "task_timeout_seconds"):
+        if cli_overrides.get(key) is not None:
+            result[key] = cli_overrides[key]
     return result
 
 

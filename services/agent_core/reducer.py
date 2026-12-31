@@ -255,6 +255,11 @@ def _find_plan_step_index(steps, action: AgentAction) -> int | None:
             f"AgentAction.step_id {action.step_id!r} does not match any current plan step"
         )
 
+    # Generated plans have explicit IDs. Ad-hoc repair/verification actions have
+    # no step ID and must not silently complete a later, unrelated plan step.
+    if any(step.step_id is not None for step in steps):
+        return None
+
     expected_kind = {
         "ask_context": "inspect",
         "run_command": "command",

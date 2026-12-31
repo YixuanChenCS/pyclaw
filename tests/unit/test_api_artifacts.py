@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from apps.api import create_app
-from apps.api.app import ArtifactDetailResponse
+from apps.api.schemas import ArtifactDetailResponse
 from apps.api.platform_api import ArtifactDownload
 from packages.shared_types import EntityNotFoundError, ErrorCode, ErrorCodeContractError
 

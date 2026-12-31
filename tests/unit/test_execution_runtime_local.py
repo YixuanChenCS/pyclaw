@@ -631,7 +631,8 @@ class TestLocalExecutionRuntimeService(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result.timed_out)
             self.assertEqual(result.termination_reason, "timeout")
             events = await repository.list_events(run_id)
-            self.assertEqual(events[-1].event_type, EventType.COMMAND_TIMEOUT)
+            self.assertIn(EventType.COMMAND_TIMEOUT, [event.event_type for event in events])
+            self.assertEqual((await repository.get_run(run_id)).status, RunStatus.NEEDS_RECOVERY)
 
     async def test_stream_events_replays_command_events_after_execution(self):
         with tempfile.TemporaryDirectory() as tmpdir:

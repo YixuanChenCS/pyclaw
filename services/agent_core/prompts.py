@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from json import dumps
+import sys
 
 from .models import AgentSession
 
@@ -20,6 +21,13 @@ Rules:
 - Do not produce shell commands as executable output.
 - You may include command-oriented work only as a high-level planned step with kind "command".
 - Keep steps structured and high-level.
+- Make the smallest sufficient plan. These step kinds are options, not a checklist.
+- Represent every requested source-file modification as a patch step, never as a command step.
+- Honor the user's file restrictions, including instructions not to modify tests.
+- Use provided file contents directly; inspect only when additional context is needed.
+- Include approval only when the user explicitly requests it or an action needs human authorization.
+- Ordinary local edits and tests do not need a ceremonial approval step.
+- End with complete. Do not add a separate summarize step before complete.
 - Use only these step kinds: inspect, patch, command, approval, summarize, complete.
 - Use the exact step-kind strings above only. Do not use synonyms such as "approve"; use "approval".
 
@@ -70,6 +78,9 @@ Rules:
 - Do not delete files.
 - Use the exact target file contents below as the source of truth for patch hunks.
 - Preserve unchanged lines and indentation exactly.
+- SEARCH should contain complete lines, including their leading spaces; never match a partial indented line.
+- For short files, replace the complete file contents so function boundaries remain clear.
+- New top-level functions must begin at column zero, outside existing function bodies.
 - If there were recent failures, correct them instead of repeating the same mistake.
 
 Return a JSON object with this shape:
@@ -105,12 +116,16 @@ Rules:
 - Do not claim the command has been executed.
 - Produce exactly one JSON object with a non-empty "command_argv" array of strings.
 - Keep the command high-signal and minimal for the requested verification step.
+- Follow an explicit test command from the user when provided.
+- Reuse successful functional verification argv below when it covers the requested tests.
+- Select the runner from the test code or verification history; do not substitute unittest for pytest functions.
+- For Python commands use this interpreter: {python_executable}
 - Do not include shell wrappers unless they are necessary.
 - If a working directory is needed, provide it as "cwd"; otherwise omit it or set it to null.
 
 Return a JSON object with this shape:
 {{
-  "command_argv": ["python", "-m", "unittest", "tests.unit.test_example"],
+  "command_argv": [{python_executable}, "-m", "pytest", "tests/unit/test_example.py"],
   "cwd": null
 }}
 
@@ -119,6 +134,9 @@ Session:
 
 Current command action:
 {action_outline}
+
+Previous verification results:
+{verification_history}
 
 Current plan:
 {current_plan}
@@ -209,6 +227,8 @@ def render_generate_command_prompt(session: AgentSession, proposed_action) -> st
     action_outline = dumps(proposed_action.to_dict(), sort_keys=True)
 
     return GENERATE_COMMAND_PROMPT_TEMPLATE.format(
+        python_executable=dumps(sys.executable),
+        verification_history=dumps([item.to_dict() for item in session.verification_history[-4:]]),
         session_outline=render_session_outline(session),
         action_outline=action_outline,
         current_plan=current_plan,

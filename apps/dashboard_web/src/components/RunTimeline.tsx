@@ -24,7 +24,7 @@ export function RunTimeline({ run, events, streamState, cancelling, filter, onFi
     <section className="pane timeline-pane" aria-label="Timeline">
       <div className="pane-header">
         <div>
-          <h2>Timeline</h2>
+          <h2>Execution timeline</h2>
           <span>{run ? run.run_id : "No run selected"}</span>
         </div>
         <div className="timeline-actions">
@@ -74,7 +74,7 @@ export function RunTimeline({ run, events, streamState, cancelling, filter, onFi
         })}
         {!visibleEvents.length && (
           <div className="empty-state">
-            {run ? (events.length ? "No events match this filter." : "No events for this run yet.") : "Select a run."}
+            {run ? (events.length ? "No events match this filter." : "No events for this run yet.") : "执行过程将在这里展开：计划、修改、验证，每一步都有迹可循。"}
           </div>
         )}
       </div>

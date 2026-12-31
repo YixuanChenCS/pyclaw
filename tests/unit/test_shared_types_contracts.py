@@ -184,11 +184,10 @@ class TestSharedTypesContracts(unittest.TestCase):
         self.assertEqual(payload["reference_file_summaries"][0]["path"], "docs/reference.md")
         self.assertEqual(payload["mentioned_paths"], ["main.py"])
 
-    def test_placeholder_modules_still_import(self):
+    def test_public_modules_import(self):
         modules = [
             "apps.api.app",
             "apps.cli.app",
-            "apps.dashboard.app",
             "packages.provider_adapters.llm",
             "packages.provider_adapters.tools",
             "services.agent_core.service",

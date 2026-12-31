@@ -93,6 +93,14 @@ async def synthesize_run_result(
         if run.status == RunStatus.FAILED and session.failure_history:
             error_message = session.failure_history[-1].message
 
+    if run.status in _TERMINAL_RUN_STATUSES:
+        for event in reversed(await repository.list_events(run.run_id)):
+            if event.run_status == run.status:
+                summary = summary or event.payload.get("summary")
+                error_message = error_message or event.payload.get("error_message")
+                if summary or error_message:
+                    break
+
     return RunResult(
         run_id=run.run_id,
         status=run.status,

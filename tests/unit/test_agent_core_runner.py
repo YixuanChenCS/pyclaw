@@ -2185,10 +2185,8 @@ class TestAgentCoreCoordinator(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcome.session.failure_history[-1].stage, "command")
         self.assertIn("runtime command exploded", outcome.session.failure_history[-1].message)
 
-    async def test_coordinator_uses_mvp_fallback_for_legacy_actions_without_step_id(self):
-        # Verifies the temporary fallback for legacy fabricated actions that do not carry a step_id yet.
-        # This catches regressions where old fake/manual actions would never update plan status at all.
-        # The expected status is correct because the fallback should update the next compatible pending command step.
+    async def test_ad_hoc_action_does_not_complete_a_later_plan_step(self):
+        # An ad-hoc repair must not mark an unrelated future step complete.
         agent_core = _SequencedFakeAgentCore(
             actions=[
                 AgentAction(
@@ -2226,7 +2224,7 @@ class TestAgentCoreCoordinator(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(outcome.status, "context_requested")
         self.assertEqual(outcome.session.current_plan.steps[0].status, TaskStatus.PENDING)
-        self.assertEqual(outcome.session.current_plan.steps[1].status, TaskStatus.SUCCEEDED)
+        self.assertEqual(outcome.session.current_plan.steps[1].status, TaskStatus.PENDING)
 
     async def test_coordinator_persists_session_after_state_changes(self):
         # Verifies that coordinator-side session mutations are durably saved after action recording and step-status updates.

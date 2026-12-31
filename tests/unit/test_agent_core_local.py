@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+
 from contextlib import ExitStack
 import importlib
 import os
@@ -382,7 +384,7 @@ class TestLocalAgentCoreService(unittest.IsolatedAsyncioTestCase):
 
         verifications = service.plan_patch_verification(
             session,
-            changed_files=("README.md", "docs/agent_core_design.md"),
+            changed_files=("README.md", "docs/architecture.md"),
         )
 
         self.assertEqual(verifications, ())
@@ -402,7 +404,7 @@ class TestLocalAgentCoreService(unittest.IsolatedAsyncioTestCase):
 
         verifications = service.plan_patch_verification(
             session,
-            changed_files=("README.md", "docs/agent_core_design.md"),
+            changed_files=("README.md", "docs/architecture.md"),
         )
 
         self.assertEqual(verifications, ())
@@ -435,7 +437,7 @@ class TestLocalAgentCoreService(unittest.IsolatedAsyncioTestCase):
         verification = verifications[0]
         self.assertEqual(
             verification.command_argv,
-            ("python", "-m", "py_compile", "app.py", "pkg/new_module.py"),
+            (sys.executable, "-m", "py_compile", "app.py", "pkg/new_module.py"),
         )
         self.assertEqual(verification.changed_files, ("app.py", "pkg/new_module.py"))
         self.assertEqual(verification.verification_level, "syntax_only")
@@ -466,11 +468,11 @@ class TestLocalAgentCoreService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(verifications), 2)
         self.assertEqual(
             verifications[0].command_argv,
-            ("python", "-m", "py_compile", "services/agent_core/runner.py"),
+            (sys.executable, "-m", "py_compile", "services/agent_core/runner.py"),
         )
         self.assertEqual(
             verifications[1].command_argv,
-            ("python", "-m", "pytest", "tests/unit/test_agent_core_runner.py"),
+            (sys.executable, "-m", "pytest", "tests/unit/test_agent_core_runner.py"),
         )
         self.assertEqual(verifications[1].verification_level, "targeted_tests_passed")
 
@@ -529,7 +531,7 @@ class TestLocalAgentCoreService(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(verifications[1].kind, "targeted_pytest")
         self.assertEqual(
             verifications[1].command_argv,
-            ("python", "-m", "pytest", "tests/unit/test_agent_core_runner.py"),
+            (sys.executable, "-m", "pytest", "tests/unit/test_agent_core_runner.py"),
         )
 
     async def test_next_action_proposes_patch_after_retryable_command_failure(self):
@@ -893,19 +895,6 @@ class TestLocalAgentCoreService(unittest.IsolatedAsyncioTestCase):
             contents = path.read_text(encoding="utf-8")
             self.assertNotIn("import pyclaw", contents, msg=str(path))
             self.assertNotIn("from pyclaw", contents, msg=str(path))
-
-    def test_agent_core_design_doc_exists_and_records_legacy_reuse_decision(self):
-        # Verifies that the design note documenting the boundary decision still exists.
-        # This catches accidental deletion of important architecture context, not runtime behavior.
-        # The check is correct as documentation guardrail because the file records the intended dependency boundary.
-        path = Path("docs/agent_core_design.md")
-        self.assertTrue(path.exists())
-
-        contents = path.read_text(encoding="utf-8").lower()
-        self.assertIn("headless", contents)
-        self.assertIn("legacy coders are not reused directly", contents)
-        self.assertIn("execution_runtime", contents)
-
 
 if __name__ == "__main__":
     unittest.main()

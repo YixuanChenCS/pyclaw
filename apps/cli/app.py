@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from packages.shared_types.timeouts import ExecutionTimeout
 import argparse
 import asyncio
 import json
@@ -7,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import AsyncIterator, Sequence
 
+from packages import __version__
 from packages.shared_types import (
     ApprovalDecision,
     RepoContextRequest,
@@ -56,7 +58,8 @@ class CLIApplication:
 
 
 def build_cli_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="agent-core")
+    parser = argparse.ArgumentParser(prog="pyclaw")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config")
     parser.add_argument("--provider")
     parser.add_argument("--model")
@@ -68,6 +71,9 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--runtime-db-path")
     parser.add_argument("--stream-poll-interval", type=float)
     parser.add_argument("--fallback-test-command")
+    parser.add_argument("--command-timeout-seconds", type=float)
+    parser.add_argument("--model-timeout-seconds", type=float)
+    parser.add_argument("--task-timeout-seconds", type=float)
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -119,6 +125,9 @@ def resolve_local_cli_runner_config(
             "runtime_db_path": args.runtime_db_path,
             "stream_poll_interval": args.stream_poll_interval,
             "fallback_test_command": args.fallback_test_command,
+            "command_timeout_seconds": args.command_timeout_seconds,
+            "model_timeout_seconds": args.model_timeout_seconds,
+            "task_timeout_seconds": args.task_timeout_seconds,
         },
     )
 
@@ -193,7 +202,15 @@ class _LocalCLIApplication(CLIApplication):
             raise NotImplementedError("Execution runtime does not support approval decisions")
         await record(decision)
 
-    async def _run_plan_command(
+    async def _run_plan_command(self, **kwargs) -> int:
+        try:
+            return await asyncio.wait_for(self._build_plan_command(**kwargs),
+                timeout=getattr(self._execution_runtime, "task_timeout_seconds", 1800))
+        except (ExecutionTimeout, asyncio.TimeoutError) as exc:
+            print(str(exc) or "Planning total time limit exceeded", file=sys.stderr)
+            return 1
+
+    async def _build_plan_command(
         self,
         *,
         workspace_path: str,
@@ -248,49 +265,57 @@ class _LocalCLIApplication(CLIApplication):
         )
         await self._claim_run(str(run_id), worker_id, lease_seconds)
 
-        initial_context = await self._repo_intelligence.build_context(
-            RepoContextRequest(
-                workspace_id=workspace.workspace_id,
-                run_id=run_id,
-                prompt=prompt,
-                target_paths=target_paths,
-                reference_paths=reference_paths,
-                max_files=max_files,
-            )
-        )
-        session = self._agent_core.create_session(
-            run_id=run_id,
-            workspace_id=workspace.workspace_id,
-            user_request=prompt,
-            repo_context=initial_context,
-        )
-        await self._agent_core.create_plan(session)
-        current_session = await self._load_or_reconstruct_session(session)
-
-        coordinator = self._require_coordinator()
-        outcome = await coordinator.run(current_session)
-        while outcome.status == "context_requested":
-            requested_context = outcome.requested_context or target_paths
-            next_context = await self._repo_intelligence.build_context(
+        async def execute():
+            initial_context = await self._repo_intelligence.build_context(
                 RepoContextRequest(
                     workspace_id=workspace.workspace_id,
                     run_id=run_id,
                     prompt=prompt,
-                    target_paths=tuple(requested_context),
+                    target_paths=target_paths,
                     reference_paths=reference_paths,
                     max_files=max_files,
                 )
             )
-            outcome = await coordinator.resume_after_context(str(run_id), next_context)
+            session = self._agent_core.create_session(
+                run_id=run_id,
+                workspace_id=workspace.workspace_id,
+                user_request=prompt,
+                repo_context=initial_context,
+            )
+            await self._agent_core.create_plan(session)
+            current_session = await self._load_or_reconstruct_session(session)
 
-        print(json.dumps(outcome.to_dict(), indent=2, ensure_ascii=False))
-        if outcome.status in {"completed", "summarized"}:
-            return 0
-        if outcome.status == "approval_requested":
-            return 2
-        if outcome.status == "needs_recovery":
-            return 3
-        return 1
+            coordinator = self._require_coordinator()
+            outcome = await coordinator.run(current_session)
+            while outcome.status == "context_requested":
+                requested_context = outcome.requested_context or target_paths
+                next_context = await self._repo_intelligence.build_context(
+                    RepoContextRequest(
+                        workspace_id=workspace.workspace_id,
+                        run_id=run_id,
+                        prompt=prompt,
+                        target_paths=tuple(requested_context),
+                        reference_paths=reference_paths,
+                        max_files=max_files,
+                    )
+                )
+                outcome = await coordinator.resume_after_context(str(run_id), next_context)
+
+            print(json.dumps(outcome.to_dict(), indent=2, ensure_ascii=False))
+            if outcome.status in {"completed", "summarized"}:
+                return 0
+            if outcome.status == "approval_requested":
+                return 2
+            if outcome.status == "needs_recovery":
+                return 3
+            return 1
+
+        try:
+            return await self._execution_runtime.run_with_deadline(str(run_id), execute)
+        except ExecutionTimeout as exc:
+            print(str(exc), file=sys.stderr)
+            result = await self._execution_runtime.repository.get_run(str(run_id))
+            return 3 if result.status.value == "needs_recovery" else 1
 
     async def _run_patch_command(
         self,
@@ -318,50 +343,58 @@ class _LocalCLIApplication(CLIApplication):
         )
         await self._claim_run(str(run_id), worker_id, lease_seconds)
 
-        repo_context = await self._repo_intelligence.build_context(
-            RepoContextRequest(
-                workspace_id=workspace.workspace_id,
-                run_id=run_id,
-                prompt=prompt,
-                target_paths=target_paths,
-                reference_paths=reference_paths,
-                max_files=max_files,
+        async def execute():
+            repo_context = await self._repo_intelligence.build_context(
+                RepoContextRequest(
+                    workspace_id=workspace.workspace_id,
+                    run_id=run_id,
+                    prompt=prompt,
+                    target_paths=target_paths,
+                    reference_paths=reference_paths,
+                    max_files=max_files,
+                )
             )
-        )
-        session = self._agent_core.create_session(
-            run_id=run_id,
-            workspace_id=workspace.workspace_id,
-            user_request=prompt,
-            repo_context=repo_context,
-            current_plan=AgentPlan(
-                goal=prompt,
-                steps=[
-                    AgentStep(
-                        step_id="step_1",
-                        kind="patch",
-                        description=prompt,
-                        target_files=target_paths,
-                        rationale="Direct patch-mode CLI run",
-                    ),
-                    AgentStep(
-                        step_id="step_2",
-                        kind="complete",
-                        description="Complete the requested patch task",
-                    ),
-                ],
-            ),
-        )
+            session = self._agent_core.create_session(
+                run_id=run_id,
+                workspace_id=workspace.workspace_id,
+                user_request=prompt,
+                repo_context=repo_context,
+                current_plan=AgentPlan(
+                    goal=prompt,
+                    steps=[
+                        AgentStep(
+                            step_id="step_1",
+                            kind="patch",
+                            description=prompt,
+                            target_files=target_paths,
+                            rationale="Direct patch-mode CLI run",
+                        ),
+                        AgentStep(
+                            step_id="step_2",
+                            kind="complete",
+                            description="Complete the requested patch task",
+                        ),
+                    ],
+                ),
+            )
 
-        coordinator = self._require_coordinator()
-        outcome = await coordinator.run(session)
-        print(json.dumps(outcome.to_dict(), indent=2, ensure_ascii=False))
-        if outcome.status in {"completed", "summarized"}:
-            return 0
-        if outcome.status == "approval_requested":
-            return 2
-        if outcome.status == "needs_recovery":
-            return 3
-        return 1
+            coordinator = self._require_coordinator()
+            outcome = await coordinator.run(session)
+            print(json.dumps(outcome.to_dict(), indent=2, ensure_ascii=False))
+            if outcome.status in {"completed", "summarized"}:
+                return 0
+            if outcome.status == "approval_requested":
+                return 2
+            if outcome.status == "needs_recovery":
+                return 3
+            return 1
+
+        try:
+            return await self._execution_runtime.run_with_deadline(str(run_id), execute)
+        except ExecutionTimeout as exc:
+            print(str(exc), file=sys.stderr)
+            result = await self._execution_runtime.repository.get_run(str(run_id))
+            return 3 if result.status.value == "needs_recovery" else 1
 
     async def _inspect_and_register_workspace(self, workspace_path: str) -> Workspace:
         workspace = Workspace(root_path=str(Path(workspace_path).resolve()))
@@ -457,5 +490,10 @@ async def _main(argv: Sequence[str]) -> int:
     return await app.run(argv)
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the service-based CLI from a console script or Python module."""
+    return asyncio.run(_main(sys.argv[1:] if argv is None else argv))
+
+
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(_main(sys.argv[1:])))
+    raise SystemExit(main())

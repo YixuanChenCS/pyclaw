@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+from packages.shared_types.timeouts import ExecutionTimeout, positive_seconds
+
 from dataclasses import dataclass, field
 from typing import Mapping, Protocol
 
@@ -38,6 +41,7 @@ class LLMProviderModelClient:
 
     provider: LLMProvider
     model: str
+    request_timeout_seconds: float = 120.0
     system_prompt: str | None = None
     response_format: Mapping[str, object] | None = field(
         default_factory=lambda: dict(JSON_RESPONSE_FORMAT)
@@ -62,11 +66,13 @@ class LLMProviderModelClient:
             )
         )
 
-        response = await self.provider.complete(
-            tuple(messages),
-            self.model,
-            response_format=self.response_format,
-        )
+        seconds = positive_seconds(self.request_timeout_seconds, "request_timeout_seconds")
+        try:
+            response = await asyncio.wait_for(self.provider.complete(
+                tuple(messages), self.model, response_format=self.response_format,
+            ), timeout=seconds)
+        except asyncio.TimeoutError as exc:
+            raise ExecutionTimeout(f"Model request timed out after {seconds:g}s") from exc
         if not response.content or not response.content.strip():
             raise ValueError("LLMProvider returned empty completion content")
         return response.content

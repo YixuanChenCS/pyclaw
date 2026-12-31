@@ -37,21 +37,12 @@ node_modules/
 .pyclaw*
 pyclaw_chat.egg-info/
 
-# Generated version files
-pyclaw/__version__.py
-pyclaw/_version.py
-
-# Jekyll / website build
-Gemfile.lock
-_site/
-.jekyll-cache/
-.jekyll-metadata
-
 # Temp / local artifacts
 .#*
-tmp.benchmarks/
-.docker_bash_historyrepo_intelligence_tags_cache_v4/
 .repo_intelligence_tags_cache.v4/
 .repo_intelligence.tags.cache.v4/
 .execution_runtime/
 scratch_agent_cli_test.txt
+
+# Local projects used to try the coding agent
+/playground/

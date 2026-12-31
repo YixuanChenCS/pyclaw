@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 from pathlib import Path
+from packages.shared_types.timeouts import positive_seconds
 from typing import BinaryIO
 
 from packages.shared_types import (
@@ -51,6 +53,7 @@ class LocalCommandExecutor:
                 "Command argv must not be empty.",
             )
 
+        timeout = positive_seconds(request.timeout_seconds if request.timeout_seconds is not None else 300, "timeout_seconds")
         cwd = self._resolve_cwd(request.cwd)
         env = os.environ.copy()
         if request.env:
@@ -69,6 +72,7 @@ class LocalCommandExecutor:
                     env=env,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    start_new_session=os.name == "posix",
                 )
             except (FileNotFoundError, NotADirectoryError, PermissionError, OSError) as exc:
                 raise ErrorCodeContractError(
@@ -87,10 +91,11 @@ class LocalCommandExecutor:
             timed_out = False
             cancelled = False
             try:
-                if request.timeout_seconds is None:
+                async def finish():
                     await process.wait()
-                else:
-                    await asyncio.wait_for(process.wait(), timeout=request.timeout_seconds)
+                    await asyncio.shield(stdout_reader)
+                    await asyncio.shield(stderr_reader)
+                await asyncio.wait_for(finish(), timeout=timeout)
             except asyncio.TimeoutError:
                 timed_out = True
                 await self._terminate_process(process)
@@ -177,6 +182,19 @@ class LocalCommandExecutor:
         return resolved
 
     async def _terminate_process(self, process: asyncio.subprocess.Process) -> None:
+        if os.name == "posix":
+            # Stop descendants too (shells/test runners may outlive their parent).
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                return
+            await asyncio.sleep(self._terminate_grace_seconds)
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await process.wait()
+            return
         if process.returncode is not None:
             return
 

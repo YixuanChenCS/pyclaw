@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import time
+from dataclasses import replace
+from packages.shared_types.timeouts import ExecutionTimeout, positive_seconds
+
 import asyncio
 import json
 import logging
@@ -71,11 +75,18 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
         observability: OpsObservabilityService | None = None,
         db_path: str | Path | None = None,
         stream_poll_interval: float = 0.05,
+        worker_id: str | None = None,
+        command_timeout_seconds: float = 300.0,
+        task_timeout_seconds: float = 1800.0,
     ) -> None:
         if repository is None:
             runtime_db_path = Path(db_path or ".execution_runtime/runtime.sqlite3")
             repository = SQLiteExecutionRuntimeRepository(runtime_db_path)
+        self.command_timeout_seconds = positive_seconds(command_timeout_seconds, "command_timeout_seconds")
+        self.task_timeout_seconds = positive_seconds(task_timeout_seconds, "task_timeout_seconds")
+        self._timed_out_runs: set[str] = set()
         self._repository = repository
+        self.worker_id = worker_id
         self._repo_store = repo_store
         self._workspace_lock_manager = workspace_lock_manager
         self._deployment_adapter = deployment_adapter
@@ -93,6 +104,60 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
 
     def set_observability(self, observability: OpsObservabilityService | None) -> None:
         self._observability = observability
+
+    async def run_with_deadline(self, run_id: str, operation):
+        """Bound one execution segment using a durable task deadline."""
+        deadline = await self._repository.get_or_create_deadline(run_id, self.task_timeout_seconds)
+        remaining = deadline - time.time()
+        task = None
+        try:
+            if remaining <= 0:
+                raise ExecutionTimeout("Task total time limit exceeded")
+            task = asyncio.create_task(operation())
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+            if not done:
+                self._timed_out_runs.add(str(run_id))
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise ExecutionTimeout("Task total time limit exceeded")
+            return await task
+        except ExecutionTimeout as exc:
+            await self.record_timeout(run_id, str(exc))
+            raise
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            self._timed_out_runs.discard(str(run_id))
+
+    async def record_timeout(self, run_id: str, reason: str) -> None:
+        run = await self._repository.get_run(run_id)
+        if run is None or run.status in TERMINAL_RUN_STATUSES or run.status in {RunStatus.CANCELLING, RunStatus.NEEDS_RECOVERY}:
+            return
+        if self.worker_id is not None and (run.worker_id != self.worker_id
+                or run.lease_expires_at is None or run.lease_expires_at <= utc_now()):
+            return
+        events = await self._repository.list_events(run_id)
+        effects = [event for event in events if event.event_type in {
+            EventType.COMMAND_STARTED, EventType.PATCH_APPLIED}
+            or (event.event_type == EventType.AGENT_MESSAGE
+                and event.payload.get("kind") == "patch.started")]
+        if effects:
+            rollback_task_id = None
+            for event in reversed(effects):
+                if event.task_id and await self._repository.list_patch_snapshots(run_id, event.task_id):
+                    rollback_task_id = event.task_id
+                    break
+            options = (RecoveryOption.REVIEW_MANUALLY, RecoveryOption.ABORT)
+            if rollback_task_id is not None:
+                options = (RecoveryOption.ROLLBACK_IF_AVAILABLE, *options)
+            await self._mark_recovery_required(
+                run.run_id, task_id=effects[-1].task_id,
+                recovery_state=(RecoveryState.ROLLBACK_AVAILABLE if rollback_task_id else RecoveryState.NEEDS_RECOVERY),
+                reason=reason, recovery_options=options, rollback_task_id=rollback_task_id)
+        else:
+            await self.finalize_run(run_id, RunResult(run_id=run.run_id,
+                status=RunStatus.FAILED, error_message=reason))
 
     async def enqueue_run(self, request: RunRequest) -> str:
         await self._ensure_started()
@@ -114,6 +179,25 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             for event in await self._repository.list_events(run.run_id):
                 await self._publish_event(event)
         return str(run.run_id)
+
+    async def assert_worker_ownership(self, run_id: str) -> None:
+        if str(run_id) in self._timed_out_runs:
+            raise ExecutionTimeout("Task deadline exceeded")
+        if self.worker_id is None:
+            return
+        run = await self._repository.get_run(run_id)
+        if (run is None or run.status != RunStatus.RUNNING
+                or run.worker_id != self.worker_id or run.lease_expires_at is None
+                or run.lease_expires_at <= utc_now()):
+            raise InvalidRunStateError(f"Worker no longer owns run {run_id}")
+
+    async def request_cancellation(self, run_id: str) -> None:
+        """Control-plane cancellation: the owning worker stops execution and acknowledges."""
+        await self._repository.request_cancellation(run_id)
+        run = await self._repository.get_run(run_id)
+        await self._publish_latest_event(run_id, event_type=(
+            EventType.RUN_CANCELLED if run.status == RunStatus.CANCELLED else EventType.RUN_STATUS_CHANGED
+        ))
 
     async def cancel_run(self, run_id: str, reason: str | None = None) -> None:
         await self._ensure_started()
@@ -226,6 +310,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
 
     async def execute_command(self, request: CommandRequest) -> CommandResult:
         await self._ensure_started()
+        await self.assert_worker_ownership(str(request.run_id))
         if not request.argv:
             raise ErrorCodeContractError(
                 ErrorCode.INVALID_REQUEST,
@@ -248,6 +333,8 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             raise InvalidRunStateError(f"Run {run.run_id} already has an active command.")
 
         workspace = await self._get_workspace(run)
+        if request.timeout_seconds is None:
+            request = replace(request, timeout_seconds=self.command_timeout_seconds)
         executor = LocalCommandExecutor(workspace.root_path)
 
         await self._append_event_with_sequence(
@@ -296,15 +383,21 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
                 run_status=run_status,
                 payload={
                     "exit_code": result.exit_code,
+                    "stdout": result.stdout[:16384],
+                    "stderr": result.stderr[:16384],
                     "timed_out": result.timed_out,
                     "cancelled": result.cancelled,
-                    "stdout_truncated": result.stdout_truncated,
-                    "stderr_truncated": result.stderr_truncated,
+                    "stdout_truncated": result.stdout_truncated or len(result.stdout) > 16384,
+                    "stderr_truncated": result.stderr_truncated or len(result.stderr) > 16384,
                     "termination_reason": result.termination_reason,
                 },
             ),
         )
 
+        if result.timed_out:
+            await self.record_timeout(run_id, f"Command timed out after {request.timeout_seconds:g}s")
+        if str(run.run_id) in self._timed_out_runs:
+            raise ExecutionTimeout("Task deadline exceeded")
         if result.cancelled:
             await self._finalize_run_cancellation(str(run.run_id), reason="Active command cancelled.")
             await self._release_workspace_lock(str(run.run_id))
@@ -312,6 +405,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
 
     async def apply_patch(self, run_id: str, proposal: PatchProposal) -> ArtifactRef:
         await self._ensure_started()
+        await self.assert_worker_ownership(run_id)
         if str(proposal.run_id) != run_id:
             raise ErrorCodeContractError(
                 ErrorCode.INVALID_REQUEST,
@@ -346,6 +440,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             ),
         )
         try:
+            await self.assert_worker_ownership(run_id)
             changed_paths = applier.apply(proposal)
         except ErrorCodeContractError as exc:
             await self._append_event_with_sequence(
@@ -424,6 +519,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
 
     async def request_approval(self, run_id: str, request: ApprovalRequest) -> str:
         await self._ensure_started()
+        await self.assert_worker_ownership(run_id)
         if str(request.run_id) != run_id:
             raise ErrorCodeContractError(
                 ErrorCode.INVALID_REQUEST,
@@ -716,6 +812,7 @@ class LocalExecutionRuntimeService(ExecutionRuntimeService):
             event_type=event_type,
             message=message,
             payload=payload,
+            expected_worker_id=self.worker_id,
         )
         await self._publish_event(event)
         return updated, event

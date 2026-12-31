@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -19,6 +19,7 @@ from packages.shared_types import (
     EntityNotFoundError,
     ErrorCode,
     ErrorCodeContractError,
+    InvalidRunStateError,
     EventId,
     EventType,
     JSONValue,
@@ -37,6 +38,7 @@ from packages.shared_types import (
     build_run_status_event,
     utc_now,
 )
+from services.agent_core.reducer import set_pending_approval
 from services.agent_core.session_store import (
     AGENT_SESSION_SCHEMA_VERSION,
     deserialize_agent_session_json,
@@ -68,6 +70,20 @@ class SQLiteExecutionRuntimeRepository:
     @property
     def db_path(self) -> Path:
         return self._db_path
+
+    async def get_or_create_deadline(self, run_id: str, seconds: float) -> float:
+        """First execution fixes the wall-clock deadline across restarts/approvals."""
+        def operation():
+            import time
+            connection = self._connect()
+            try:
+                connection.execute("INSERT OR IGNORE INTO run_deadlines VALUES (?, ?)",
+                                   (str(run_id), time.time() + seconds))
+                return float(connection.execute("SELECT deadline FROM run_deadlines WHERE run_id = ?",
+                                                (str(run_id),)).fetchone()[0])
+            finally:
+                connection.close()
+        return await asyncio.to_thread(operation)
 
     async def create_run(
         self,
@@ -127,6 +143,7 @@ class SQLiteExecutionRuntimeRepository:
         message: str | None = None,
         payload: Mapping[str, JSONValue] | None = None,
         now: datetime | None = None,
+        expected_worker_id: str | None = None,
     ) -> tuple[Run, RunEvent]:
         return await asyncio.to_thread(
             self._update_run_status_sync,
@@ -136,7 +153,26 @@ class SQLiteExecutionRuntimeRepository:
             message,
             dict(payload or {}),
             now,
+            expected_worker_id,
         )
+
+    async def request_cancellation(self, run_id: str) -> None:
+        await asyncio.to_thread(self._request_cancellation_sync, RunId(run_id))
+
+    def _request_cancellation_sync(self, run_id: RunId) -> None:
+        with self._transaction("IMMEDIATE") as connection:
+            run = self._run_from_row(self._select_run_for_update(connection, run_id))
+            if run.status in TERMINAL_RUN_STATUSES:
+                raise InvalidRunStateError(f"Cannot cancel terminal run {run_id}")
+            if run.status == RunStatus.CANCELLING:
+                return
+            now = utc_now()
+            status = RunStatus.CANCELLING if run.worker_id else RunStatus.CANCELLED
+            run = replace(run, status=status, updated_at=now,
+                          finished_at=now if status == RunStatus.CANCELLED else None)
+            self._update_run_row(connection, run)
+            self._append_event_with_sequence_in_tx(connection, run_id, build_run_status_event(
+                run, run_status_event_type(status), message="Cancellation requested."))
 
     async def append_event_with_sequence(
         self,
@@ -225,6 +261,43 @@ class SQLiteExecutionRuntimeRepository:
     ) -> tuple[Run, ...]:
         return await asyncio.to_thread(self._recover_stale_runs_sync, now or utc_now())
 
+    async def get_target_paths(self, run_id: str) -> tuple[str, ...]:
+        def read():
+            with closing(self._connect()) as connection:
+                row = connection.execute(
+                    "SELECT request_fingerprint FROM run_idempotency WHERE run_id = ?", (run_id,)
+                ).fetchone()
+            return tuple(json_loads(row[0]).get("target_paths", ())) if row else ()
+        return await asyncio.to_thread(read)
+
+    async def queue_decided_approvals(self) -> None:
+        """Publish saved decisions only once the coordinator checkpoint is durable."""
+        await asyncio.to_thread(self._queue_decided_approvals_sync)
+
+    def _queue_decided_approvals_sync(self) -> None:
+        with self._transaction("IMMEDIATE") as connection:
+            rows = connection.execute(
+                "SELECT r.*, s.session_json, s.schema_version FROM runs r "
+                "JOIN agent_sessions s USING(run_id) WHERE r.status = ?",
+                (RunStatus.WAITING_FOR_APPROVAL.value,),
+            ).fetchall()
+            for row in rows:
+                session = deserialize_agent_session_json(
+                    row["session_json"], schema_version=int(row["schema_version"])
+                )
+                approval = connection.execute(
+                    "SELECT approved FROM approvals WHERE approval_id = ? AND run_id = ?",
+                    (str(session.pending_approval_id), row["run_id"]),
+                ).fetchone()
+                if approval is None or approval[0] is None:
+                    continue
+                run = replace(self._run_from_row(row), status=RunStatus.QUEUED, updated_at=utc_now())
+                self._update_run_row(connection, run)
+                self._append_event_with_sequence_in_tx(
+                    connection, run.run_id,
+                    build_run_status_event(run, EventType.RUN_QUEUED, message="Approval decided; awaiting worker."),
+                )
+
     async def create_artifact(self, artifact: Artifact) -> None:
         await asyncio.to_thread(self._create_artifact_sync, artifact)
 
@@ -298,6 +371,9 @@ class SQLiteExecutionRuntimeRepository:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS run_deadlines (
+                    run_id TEXT PRIMARY KEY, deadline REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id TEXT PRIMARY KEY,
                     workspace_id TEXT NOT NULL,
@@ -594,19 +670,25 @@ class SQLiteExecutionRuntimeRepository:
         message: str | None,
         payload: Mapping[str, JSONValue],
         now: datetime | None,
+        expected_worker_id: str | None = None,
     ) -> tuple[Run, RunEvent]:
         now = now or utc_now()
         with self._transaction("IMMEDIATE") as connection:
             row = self._select_run_for_update(connection, run_id)
             current = self._run_from_row(row)
+            if expected_worker_id is not None and (
+                current.worker_id != expected_worker_id or current.lease_expires_at is None
+                or current.lease_expires_at <= now
+            ):
+                raise InvalidRunStateError(f"Worker no longer owns run {run_id}")
             validate_run_transition(current.status, status)
 
             updated = replace(
                 current,
                 status=status,
-                worker_id=current.worker_id if status == RunStatus.RUNNING else None,
-                lease_expires_at=current.lease_expires_at if status == RunStatus.RUNNING else None,
-                last_heartbeat_at=current.last_heartbeat_at if status == RunStatus.RUNNING else None,
+                worker_id=current.worker_id if status in {RunStatus.RUNNING, RunStatus.CANCELLING} else None,
+                lease_expires_at=current.lease_expires_at if status in {RunStatus.RUNNING, RunStatus.CANCELLING} else None,
+                last_heartbeat_at=current.last_heartbeat_at if status in {RunStatus.RUNNING, RunStatus.CANCELLING} else None,
                 updated_at=now,
                 finished_at=now if status in TERMINAL_RUN_STATUSES else current.finished_at,
             )
@@ -656,9 +738,9 @@ class SQLiteExecutionRuntimeRepository:
                       SELECT 1
                       FROM runs AS active
                       WHERE active.workspace_id = queued.workspace_id
-                        AND active.status = ?
-                        AND active.lease_expires_at IS NOT NULL
-                        AND active.lease_expires_at >= ?
+                        AND (active.status IN ('cancelling', 'needs_recovery')
+                             OR (active.status = ? AND active.lease_expires_at IS NOT NULL
+                                 AND active.lease_expires_at >= ?))
                   )
                 ORDER BY queued.created_at ASC, queued.run_id ASC
                 LIMIT 1
@@ -743,9 +825,9 @@ class SQLiteExecutionRuntimeRepository:
                 FROM runs AS active
                 WHERE active.workspace_id = ?
                   AND active.run_id != ?
-                  AND active.status = ?
-                  AND active.lease_expires_at IS NOT NULL
-                  AND active.lease_expires_at >= ?
+                  AND (active.status IN ('cancelling', 'needs_recovery')
+                       OR (active.status = ? AND active.lease_expires_at IS NOT NULL
+                           AND active.lease_expires_at >= ?))
                 LIMIT 1
                 """,
                 (
@@ -811,7 +893,8 @@ class SQLiteExecutionRuntimeRepository:
         with self._transaction("IMMEDIATE") as connection:
             row = self._select_run_for_update(connection, run_id)
             current = self._run_from_row(row)
-            if current.status != RunStatus.RUNNING or current.worker_id != worker_id:
+            if (current.status != RunStatus.RUNNING or current.worker_id != worker_id
+                    or current.lease_expires_at is None or current.lease_expires_at <= now):
                 return None
 
             updated = replace(
@@ -827,6 +910,18 @@ class SQLiteExecutionRuntimeRepository:
         recovered_runs: list[Run] = []
         serialized_now = serialize_datetime(now)
         with self._transaction("IMMEDIATE") as connection:
+            cancelled_rows = connection.execute(
+                "SELECT * FROM runs WHERE status = ? AND (lease_expires_at IS NULL OR lease_expires_at < ?)",
+                (RunStatus.CANCELLING.value, serialized_now),
+            ).fetchall()
+            for row in cancelled_rows:
+                run = replace(self._run_from_row(row), status=RunStatus.CANCELLED,
+                              worker_id=None, lease_expires_at=None, last_heartbeat_at=None,
+                              finished_at=now, updated_at=now)
+                self._update_run_row(connection, run)
+                self._append_event_with_sequence_in_tx(
+                    connection, run.run_id, build_run_status_event(run, EventType.RUN_CANCELLED)
+                )
             rows = connection.execute(
                 """
                 SELECT * FROM runs
@@ -1014,6 +1109,19 @@ class SQLiteExecutionRuntimeRepository:
             validate_run_transition(current.status, RunStatus.WAITING_FOR_APPROVAL)
 
             self._insert_approval_request(connection, request)
+            checkpoint = connection.execute(
+                "SELECT session_json, schema_version FROM agent_sessions WHERE run_id = ?",
+                (str(request.run_id),),
+            ).fetchone()
+            if checkpoint is not None:
+                session = deserialize_agent_session_json(
+                    checkpoint["session_json"], schema_version=int(checkpoint["schema_version"])
+                )
+                if (session.pending_action is not None
+                        and str(session.pending_action.action_id) == str(request.task_id)):
+                    self._save_agent_session_in_tx(connection, set_pending_approval(
+                        session, action=session.pending_action, approval_id=str(request.approval_id)
+                    ))
 
             suspended = replace(
                 current,
@@ -1172,52 +1280,55 @@ class SQLiteExecutionRuntimeRepository:
             )
 
     def _save_agent_session_sync(self, session: AgentSession) -> None:
+        with self._transaction("IMMEDIATE") as connection:
+            self._save_agent_session_in_tx(connection, session)
+
+    def _save_agent_session_in_tx(self, connection, session: AgentSession) -> None:
         now = utc_now()
         serialized = serialize_agent_session(session)
-        with self._transaction("IMMEDIATE") as connection:
-            existing = connection.execute(
-                """
-                SELECT revision, created_at
-                FROM agent_sessions
-                WHERE run_id = ?
-                """,
-                (str(session.run_id),),
-            ).fetchone()
+        existing = connection.execute(
+            """
+            SELECT revision, created_at
+            FROM agent_sessions
+            WHERE run_id = ?
+            """,
+            (str(session.run_id),),
+        ).fetchone()
 
-            if existing is None:
-                connection.execute(
-                    """
-                    INSERT INTO agent_sessions (
-                        run_id, workspace_id, session_json, schema_version, revision, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        str(session.run_id),
-                        str(session.workspace_id),
-                        serialized,
-                        AGENT_SESSION_SCHEMA_VERSION,
-                        1,
-                        serialize_datetime(now),
-                        serialize_datetime(now),
-                    ),
-                )
-                return
-
+        if existing is None:
             connection.execute(
                 """
-                UPDATE agent_sessions
-                SET workspace_id = ?, session_json = ?, schema_version = ?, revision = ?, updated_at = ?
-                WHERE run_id = ?
+                INSERT INTO agent_sessions (
+                    run_id, workspace_id, session_json, schema_version, revision, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    str(session.run_id),
                     str(session.workspace_id),
                     serialized,
                     AGENT_SESSION_SCHEMA_VERSION,
-                    int(existing["revision"]) + 1,
+                    1,
                     serialize_datetime(now),
-                    str(session.run_id),
+                    serialize_datetime(now),
                 ),
             )
+            return
+
+        connection.execute(
+            """
+            UPDATE agent_sessions
+            SET workspace_id = ?, session_json = ?, schema_version = ?, revision = ?, updated_at = ?
+            WHERE run_id = ?
+            """,
+            (
+                str(session.workspace_id),
+                serialized,
+                AGENT_SESSION_SCHEMA_VERSION,
+                int(existing["revision"]) + 1,
+                serialize_datetime(now),
+                str(session.run_id),
+            ),
+        )
 
     def _load_agent_session_sync(self, run_id: RunId) -> AgentSession | None:
         connection = self._connect()

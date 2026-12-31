@@ -13,6 +13,7 @@ import type {
   RunResult,
   UsageReport,
 } from "./types";
+import { CreateRunForm } from "./components/CreateRunForm";
 import { ApprovalPanel } from "./components/ApprovalPanel";
 import { ArtifactViewer } from "./components/ArtifactViewer";
 import { ObservabilityPanel } from "./components/ObservabilityPanel";
@@ -54,6 +55,8 @@ export function App() {
   const [loadingRepoInsights, setLoadingRepoInsights] = useState(false);
   const [streamState, setStreamState] = useState("idle");
   const [error, setError] = useState<string | null>(null);
+  const [inspectorTab, setInspectorTab] = useState("changes");
+  const [showConnection, setShowConnection] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
 
   const api = useMemo(() => new PyclawApi({ baseUrl, token }), [baseUrl, token]);
@@ -124,7 +127,7 @@ export function App() {
       } catch (error_) {
         setRepoInsights(null);
         if (error_ instanceof ApiError && error_.status === 404) {
-          setRepoInsightsMessage("Repo insights API is not available yet. Expected GET /runs/{run_id}/repo-insights.");
+          setRepoInsightsMessage("仓库分析视图尚未接入，当前可查看修改与执行日志。");
         } else {
           setRepoInsightsMessage(error_ instanceof Error ? error_.message : String(error_));
         }
@@ -200,6 +203,7 @@ export function App() {
         api.listApprovals(runId),
       ]);
       setSelectedRun(freshRun);
+      setRuns((current) => current.map((run) => run.run_id === runId ? freshRun : run));
       setArtifacts(runArtifacts);
       setApprovals(runApprovals);
     } catch (error_) {
@@ -343,33 +347,21 @@ export function App() {
   return (
     <main className="dashboard-shell">
       <header className="topbar">
-        <div>
-          <h1>Pyclaw Dashboard</h1>
-          <span>prompt, approvals, files, search, timeline, diffs, logs, repo insights, health</span>
+        <a className="brand" href="#"><span className="brand-mark">⌘</span><strong>pyclaw<span className="brand-label"> / agent workspace</span></strong></a>
+        <div className="topbar-actions">
+          <span className={`connection-status ${health?.status === "ready" ? "online" : ""}`}><i />{health?.status === "ready" ? "API connected" : "API not ready"}</span>
+          <button type="button" className="settings-button" aria-expanded={showConnection} onClick={() => setShowConnection(!showConnection)}>⚙ Connection</button>
         </div>
-        <form className="connection-form" onSubmit={(event) => event.preventDefault()}>
-          <label>
-            API
-            <input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} />
-          </label>
-          <label>
-            Token
-            <input
-              value={token}
-              onChange={(event) => setToken(event.target.value)}
-              placeholder="optional bearer token"
-              type="password"
-            />
-          </label>
-          <button type="button" onClick={refreshRuns}>
-            Refresh
-          </button>
-        </form>
       </header>
+      {showConnection && <form className="connection-form" onSubmit={(event) => { event.preventDefault(); void refreshRuns(); void refreshHealth(); }}>
+        <label>API endpoint<input value={baseUrl} onChange={(event) => setBaseUrl(event.target.value)} /></label>
+        <label>Access token<input value={token} onChange={(event) => setToken(event.target.value)} placeholder="Optional bearer token" type="password" /></label>
+        <button type="submit">Reconnect ↗</button>
+      </form>}
 
       {error && (
         <div className="error-banner" role="alert">
-          {error}
+          {error === "Failed to fetch" ? "暂时无法连接 API。请确认 API 服务已启动，或在 Connection 中检查连接地址。" : error}
         </div>
       )}
 
@@ -378,13 +370,19 @@ export function App() {
           runs={filteredRuns}
           selectedRunId={selectedRun?.run_id ?? null}
           loading={loadingRuns}
-          creating={creatingRun}
           filters={runFilters}
           onSelect={setSelectedRun}
           onRefresh={refreshRuns}
           onFiltersChange={setRunFilters}
-          onCreate={createRun}
         />
+        <div className="agent-column">
+          <section className="welcome-panel">
+            <div className="eyebrow"><span className="spark">✳</span> YOUR LOCAL CODING AGENT</div>
+            <h1>Make your next<br /><span>commit happen.</span></h1>
+            <p>从一个想法开始。让 agent 理解代码、完成修改，并验证结果。</p>
+            <CreateRunForm creating={creatingRun} onCreate={createRun} />
+            <div className="workflow-caption"><span>01 理解仓库</span><i>→</i><span>02 修改代码</span><i>→</i><span>03 运行验证</span></div>
+          </section>
         <RunTimeline
           run={selectedRun}
           events={events}
@@ -394,7 +392,15 @@ export function App() {
           onFilterChange={setEventFilter}
           onCancel={cancelRun}
         />
-        <div className="detail-stack">
+        </div>
+        <aside className="inspector">
+          <div className="inspector-heading"><span>WORKSPACE INSPECTOR</span><span className="inspector-count">{artifacts.length} artifacts</span></div>
+          <div className="inspector-tabs" aria-label="Inspector views">
+            {[["changes", "Changes"], ["logs", "Terminal"], ["system", "Overview"]].map(([value, label]) => <button key={value} type="button" aria-pressed={inspectorTab === value} className={inspectorTab === value ? "selected" : ""} onClick={() => setInspectorTab(value)}>{label}</button>)}
+          </div>
+          <div className="detail-stack">
+          {inspectorTab === "system" && <>
+
           <RepoInsights
             runId={selectedRun?.run_id ?? null}
             insights={repoInsights}
@@ -402,7 +408,8 @@ export function App() {
             message={repoInsightsMessage}
             onRefresh={() => (selectedRun ? refreshRepoInsights(selectedRun.run_id) : Promise.resolve())}
           />
-          <ArtifactViewer
+          </>}
+          {inspectorTab === "changes" && <ArtifactViewer
             title="Diff"
             artifacts={artifacts}
             selectedId={selectedDiffId}
@@ -410,8 +417,8 @@ export function App() {
             emptyText="No diff or patch artifacts for this run."
             apiBaseUrl={baseUrl}
             onSelect={setSelectedDiffId}
-          />
-          <ArtifactViewer
+          />}
+          {inspectorTab === "logs" && <ArtifactViewer
             title="Logs"
             artifacts={artifacts}
             selectedId={selectedLogId}
@@ -420,8 +427,9 @@ export function App() {
             apiBaseUrl={baseUrl}
             fallbackText={eventLogText}
             onSelect={setSelectedLogId}
-          />
+          />}
           <ApprovalPanel approvals={approvals} decidingId={decidingId} onDecision={decideApproval} />
+          {inspectorTab === "system" && <>
           <SystemHealthPanel health={health} checkingHealth={checkingHealth} onRefreshHealth={refreshHealth} />
           <ObservabilityPanel
             auditLogs={auditLogs}
@@ -431,7 +439,10 @@ export function App() {
             selectedRunId={selectedRun?.run_id ?? null}
             onRefresh={refreshObservability}
           />
+          </>}
         </div>
+        <div className="inspector-footer"><span>⌘</span> Built to work alongside you.</div>
+        </aside>
       </div>
     </main>
   );

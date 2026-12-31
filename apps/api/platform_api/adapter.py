@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from uuid import NAMESPACE_URL, uuid5
 import mimetypes
 from pathlib import Path
 from typing import AsyncIterator, Sequence
@@ -30,6 +32,7 @@ from packages.shared_types import (
     Session,
     SessionId,
     Workspace,
+    WorkspaceId,
 )
 from services.agent_core import (
     AgentCoreCoordinator,
@@ -37,13 +40,12 @@ from services.agent_core import (
     build_local_agent_runner_stack,
     resolve_local_agent_runner_config,
 )
-from services.agent_core.validation import AgentStateValidationError
+from services.execution_runtime.workspaces import SQLiteWorkspaceRepoStore
 from services.execution_runtime import ExecutionRuntimeService, SQLiteExecutionRuntimeRepository
 from services.ops_observability import OpsObservabilityService, SQLiteOpsObservabilityService
 from services.repo_intelligence import LocalRepoIntelligenceService, RepoIntelligenceService
 
 from apps._local_support import (
-    WorkspaceRegistryRepoStore,
     synthesize_run_result,
 )
 from apps.api.platform_api.base import ArtifactDownload, PlatformAPI
@@ -120,6 +122,7 @@ class LocalPlatformAPIAdapter(PlatformAPI):
     ) -> str:
         workspace = Workspace(root_path=workspace_path)
         inspected = await self._repo_intelligence.inspect_workspace(workspace)
+        inspected = replace(inspected, workspace_id=WorkspaceId("ws_" + uuid5(NAMESPACE_URL, inspected.root_path).hex))
         register_workspace = getattr(self._workspace_store, "register_workspace", None)
         if callable(register_workspace):
             register_workspace(inspected)
@@ -337,12 +340,7 @@ class LocalPlatformAPIAdapter(PlatformAPI):
                     "run_id": str(decision.run_id),
                 },
             )
-        await self._coordinator.resume_after_approval(
-            str(decision.run_id),
-            approved=decision.approved,
-            reviewer=decision.reviewer,
-            comment=decision.comment,
-        )
+        await self._execution_runtime.record_approval_decision(decision)
 
     async def decide_approval(
         self,
@@ -359,21 +357,19 @@ class LocalPlatformAPIAdapter(PlatformAPI):
             raise InvalidRunStateError(
                 f"Approval {approval_id} is already finalized with status {approval.status}"
             )
-        try:
-            await self._coordinator.resume_after_approval(
-                str(approval.run_id),
-                approved=approved,
-                comment=comment,
-            )
-        except AgentStateValidationError as exc:
-            raise InvalidRunStateError(str(exc)) from exc
+        await self.submit_approval(ApprovalDecision(
+            approval_id=approval.approval_id,
+            run_id=approval.run_id,
+            approved=approved,
+            comment=comment,
+        ))
         updated = await repository.get_approval(ApprovalId(approval_id))
         if updated is None:
             raise EntityNotFoundError("approval", approval_id)
         return updated
 
     async def cancel_run(self, run_id: str) -> None:
-        await self._execution_runtime.cancel_run(run_id)
+        await self._execution_runtime.request_cancellation(run_id)
 
     async def trigger_deployment(self, request: DeploymentRequest) -> DeploymentResult:
         return await self._execution_runtime.deploy(request)
@@ -693,7 +689,7 @@ def create_local_platform_api_from_config(
     *,
     deployment_adapter: DeploymentAdapter | None = None,
 ) -> PlatformAPI:
-    workspace_store = WorkspaceRegistryRepoStore()
+    workspace_store = SQLiteWorkspaceRepoStore(config.runtime_db_path)
     repo_intelligence = LocalRepoIntelligenceService()
     observability = SQLiteOpsObservabilityService(_observability_db_path(config.runtime_db_path))
     stack = build_local_agent_runner_stack(

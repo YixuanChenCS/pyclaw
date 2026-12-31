@@ -7,7 +7,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -18,39 +17,63 @@ classifiers = [
     "Topic :: Software Development",
 ]
 requires-python = ">=3.10,<3.15"
-dynamic = ["dependencies", "optional-dependencies", "version"]
+dynamic = ["version"]
+# Keep direct runtime dependencies here; uv.lock pins the resolved dependency graph.
+dependencies = [
+    "diff-match-patch==20241021",
+    "diskcache==5.6.3",
+    "fastapi==0.135.1",
+    "GitPython==3.1.46",
+    "grep-ast==0.9.0",
+    "litellm==1.82.3",
+    "networkx==3.4.2",
+    "pathspec==1.0.4",
+    "pydantic==2.12.5",
+    "Pygments==2.19.2",
+    "PyYAML==6.0.3",
+    "tqdm==4.67.3",
+    # Keep the parser and bundled grammars compatible with the query API.
+    "tree-sitter==0.25.2",
+    "tree-sitter-language-pack==0.13.0",
+    # NetworkX PageRank requires SciPy; retain the supported Python split.
+    "numpy<2; python_version < '3.11'",
+    "numpy>=2.3,<2.5; python_version >= '3.11'",
+    "scipy<1.16; python_version < '3.11'",
+    "scipy>=1.16.1,<1.18; python_version >= '3.11'",
+    "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8,<10",
+    "httpx==0.28.1", # FastAPI TestClient
+    "pre-commit>=4,<5",
+    "requests==2.32.5", # Manual query-resource maintenance script
+]
 
 [project.urls]
 Homepage = "https://github.com/Pyclaw-AI/pyclaw"
 
 [project.scripts]
-pyclaw = "pyclaw.main:main"
-
-[tool.setuptools.dynamic]
-dependencies = { file = "requirements.txt" }
-
-[tool.setuptools.dynamic.optional-dependencies]
-# The compiled *.txt files are interpreter-specific lock outputs.
-# Use the source *.in files for extras so markers remain valid across
-# every Python version declared in requires-python.
-dev = { file = "requirements/requirements-dev.in" }
-help = { file = "requirements/requirements-help.in" }
-browser = { file = "requirements/requirements-browser.in" }
-playwright = { file = "requirements/requirements-playwright.in" }
+pyclaw = "apps.cli.app:main"
 
 [tool.setuptools]
 include-package-data = true
 
 [tool.setuptools.packages.find]
-include = ["pyclaw*", "apps*", "services*", "packages*"]
+include = ["apps*", "services*", "packages*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"services.repo_intelligence" = ["queries/**/*.scm"]
 
 [build-system]
 requires = ["setuptools>=68", "setuptools_scm[toml]>=8"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools_scm]
-write_to = "pyclaw/_version.py"
+# Store the SCM version in distribution metadata; do not generate a legacy package.
 
 [tool.codespell]
-skip = "*.svg,Gemfile.lock,tests/fixtures/*,pyclaw/website/assets/*"
+skip = "*.svg,tests/fixtures/*"
 write-changes = true
