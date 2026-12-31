@@ -11,7 +11,7 @@ from packages.shared_types.timeouts import ExecutionTimeout
 from services.agent_core.bootstrap import resolve_local_agent_runner_config
 from services.agent_core.model_client import LLMProviderModelClient
 from services.execution_runtime import LocalExecutionRuntimeService, SQLiteExecutionRuntimeRepository
-
+from services.agent_core import bootstrap
 
 class TestTimeoutConfig(unittest.TestCase):
     def test_defaults_and_file_precedence(self):
@@ -130,7 +130,7 @@ class TestExecutionTimeouts(unittest.IsolatedAsyncioTestCase):
             {'command_argv': [sys.executable, '-c', 'import time; time.sleep(30)'], 'cwd': '.'},
         ]
         config = LocalAgentRunnerConfig(runtime_db_path=str(self.root / 'cli.db'), task_timeout_seconds=.5)
-        with patch('services.agent_core.bootstrap.build_model_client', return_value=FakeModelClient(responses)):
+        with patch.object(bootstrap,'build_model_client',return_value=FakeModelClient(responses)):
             cli = create_local_cli_application_from_config(config)
         code = await cli.run(['agent-run', '--workspace', str(self.root), '--prompt', 'verify'])
         self.assertEqual(code, 3)
